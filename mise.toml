@@ -29,10 +29,11 @@ description = "Format the Cinch code"
 run = "sh tools/fmt.sh"
 
 [tasks.lint]
-description = "Check the scripts, the layout of the Cinch code, and every module on both compilers"
+description = "Check the scripts, the layout of the Cinch code, the code in README.md, and every module on both compilers"
 run = [
   "shellcheck tools/*.sh",
   "uvx ruff check tools",
   "sh tools/fmt.sh --check",
+  "uv run tools/readme.py",
   "uv run tools/build.py check tests/*.cinch examples/*.cinch",
 ]
