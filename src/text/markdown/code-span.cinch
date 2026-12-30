@@ -5,10 +5,10 @@
 import data/list as list
 import data/machine
 import data/nat as nat
-import data/set (Bin, Set, Tip)
-import data/set as set
 import data/string as string
 
+import text/markdown/map (Map)
+import text/markdown/map as map
 import text/markdown/scan (letter, skip-run)
 import text/markdown/source (Literal, Part, Piece, Source, after-ending, byte, line-limit, together)
 
@@ -21,7 +21,7 @@ data Ticks = { start: Nat, size: Nat, close: Option Nat, less: Option Nat }
 -- | All of the runs in a part of a text. Looking for the end of each code span on its own would
 -- take too long in a text with many runs that don't match.
 all-ticks: Bytes -> (end: Nat) -> (at: Nat) -> List Ticks
-all-ticks bytes end at = closed (runs bytes end at []) set/empty []
+all-ticks bytes end at = closed (runs bytes end at []) map/empty []
 
 -- | The runs of backticks, last one first.
 runs: Bytes -> (end: Nat) -> (at: Nat) -> List Seen -> List Seen
@@ -36,31 +36,17 @@ runs bytes end at found =
 
 data Seen = { start: Nat, size: Nat }
 
-instance Ord_Seen: Ord Seen
-  (<) a b = a.size < b.size
-  (<=) a b = a.size <= b.size
-  (>) a b = a.size > b.size
-  (>=) a b = a.size >= b.size
-
--- | Find the ends of the runs, from the last one to the first. `after` has the nearest run of
--- each size after them.
-closed: List Seen -> (after: Set Seen) -> List Ticks -> List Ticks
+-- | Find the ends of the runs, from the last one to the first. `after` has the start of the
+-- nearest run of each size after them.
+closed: List Seen -> (after: Map Nat Nat) -> List Ticks -> List Ticks
 closed found after ticks = case found of
   [] -> ticks
   run : rest ->
     let
-      close = of-size run.size after
-      less = of-size (nat/saturating-sub run.size 1) after
+      close = map/lookup run.size after
+      less = map/lookup (nat/saturating-sub run.size 1) after
       known = Ticks { start = run.start, size = run.size, close, less }
-    in closed rest (set/insert run after) (known : ticks)
-
-of-size: Nat -> Set Seen -> Option Nat
-of-size size seen = case seen of
-  Tip -> None
-  Bin _ run smaller larger ->
-    if size < run.size then of-size size smaller
-    else if run.size < size then of-size size larger
-    else Some run.start
+    in closed rest (map/insert run.size run.start after) (known : ticks)
 
 -- | The run at a place, and the runs from there on.
 ticks-at: (at: Nat) -> List Ticks -> (Option Ticks, List Ticks)

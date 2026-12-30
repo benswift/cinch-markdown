@@ -15,6 +15,7 @@ modules = [
   { name = "text/markdown/html", path = "src/text/markdown/html.cinch", exposed = false },
   { name = "text/markdown/html-block", path = "src/text/markdown/html-block.cinch", exposed = false },
   { name = "text/markdown/inline", path = "src/text/markdown/inline.cinch", exposed = false },
+  { name = "text/markdown/map", path = "src/text/markdown/map.cinch", exposed = false },
   { name = "text/markdown/options", path = "src/text/markdown/options.cinch", exposed = false },
   { name = "text/markdown/output", path = "src/text/markdown/output.cinch", exposed = false },
   { name = "text/markdown/reference", path = "src/text/markdown/reference.cinch", exposed = false },

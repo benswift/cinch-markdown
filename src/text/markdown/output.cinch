@@ -3,62 +3,48 @@
 #![deny(undeclared-diverges)]
 
 import data/list as list
-import data/set (Bin, Set, Tip)
-import data/set as set
 import data/string (Builder, sb-new, sb-push-line, sb-push-str, sb-push-strs)
 import data/string as string
 import text/show
 
 import text/markdown/escape (address, escape)
+import text/markdown/map (Map)
+import text/markdown/map as map
 import text/markdown/tree (Block, FootnoteDefinition)
 import text/markdown/tree as tree
 
 export Output (..), Note (..), new, push, push-all, push-line, refer, back-links
 
--- | `waiting` has the footnotes that have a number and aren't in the HTML yet, last one first.
--- `count` is how many have a number.
-data Output = { html: Builder, notes: Set Note, count: Nat, waiting: List Note }
+-- | `notes` has the footnotes by their label. `count` is how many have a number, and `waiting`
+-- has the ones of them that aren't in the HTML yet, last one first.
+data Output = { html: Builder, notes: Map String Note, count: Nat, waiting: List Note }
 
 -- | A footnote. Its number is 0 until something refers to it, and `uses` counts what does.
 data Note = { label: String, block: Block, number: Nat, uses: Nat }
 
-instance Ord_Note: Ord Note
-  (<) a b = a.label < b.label
-  (<=) a b = a.label <= b.label
-  (>) a b = a.label > b.label
-  (>=) a b = a.label >= b.label
-
 -- | An empty output for blocks that can refer to the footnotes in them.
 new: List Block -> Output
-new blocks = Output { html = sb-new (), notes = notes-in blocks set/empty, count = 0, waiting = [] }
+new blocks = Output { html = sb-new (), notes = notes-in blocks map/empty, count = 0, waiting = [] }
 
 -- | All of the footnotes in blocks. If two have the same label, it's for the first one.
-notes-in: List Block -> Set Note -> Set Note
+notes-in: List Block -> Map String Note -> Map String Note
 notes-in blocks notes = case blocks of
   [] -> notes
   block : rest -> case block of
     FootnoteDefinition _ label children ->
-      let known = case named label notes of
+      let known = case map/lookup label notes of
             Some _ -> notes
-            None -> set/insert (Note { label, block, number = 0, uses = 0 }) notes
+            None -> map/insert label (Note { label, block, number = 0, uses = 0 }) notes
       in notes-in rest (notes-in children known)
     tree/BlockQuote _ children -> notes-in rest (notes-in children notes)
     tree/BulletList _ _ items -> notes-in rest (notes-in-items items notes)
     tree/OrderedList _ _ _ items -> notes-in rest (notes-in-items items notes)
     _ -> notes-in rest notes
 
-notes-in-items: List tree/Item -> Set Note -> Set Note
+notes-in-items: List tree/Item -> Map String Note -> Map String Note
 notes-in-items items notes = case items of
   [] -> notes
   tree/Item { span = _, checked = _, children } : rest -> notes-in-items rest (notes-in children notes)
-
-named: (label: String) -> Set Note -> Option Note
-named label notes = case notes of
-  Tip -> None
-  Bin _ note before after ->
-    if label < note.label then named label before
-    else if note.label < label then named label after
-    else Some note
 
 push: Output %1 -> String -> Output
 push out text = case out of
@@ -76,7 +62,7 @@ push-line out text = case out of
 -- footnote is text.
 refer: (label: String) -> Output %1 -> Output
 refer label out = case out of
-  Output { html, notes, count, waiting } -> case named label notes of
+  Output { html, notes, count, waiting } -> case map/lookup label notes of
     None -> Output { html = sb-push-strs html ["[^", escape label, "]"], notes, count, waiting }
     Some note ->
       let
@@ -90,7 +76,7 @@ refer label out = case out of
           ]
       in Output
         { html = sb-push-strs html texts
-        , notes = set/insert known notes
+        , notes = map/insert label known notes
         , count = if is-new then number else count
         , waiting = if is-new then known : waiting else waiting
         }
@@ -102,7 +88,7 @@ suffix use = if use <= 1 then "" else string/concat-all ["-", show use]
 -- | Links from a footnote to everything that refers to it.
 back-links: (label: String) -> Output %1 -> Output
 back-links label out = case out of
-  Output { html, notes, count, waiting } -> case named label notes of
+  Output { html, notes, count, waiting } -> case map/lookup label notes of
     None -> Output { html, notes, count, waiting }
     Some note -> Output { html = links-from (address label) note.number note.uses 1 html, notes, count, waiting }
 

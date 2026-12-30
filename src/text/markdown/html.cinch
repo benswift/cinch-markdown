@@ -3,12 +3,12 @@
 #![deny(undeclared-diverges)]
 
 import data/list as list
-import data/set as set
 import data/string (sb-finish, sb-new, sb-push-strs)
 import data/string as string
 import text/show
 
 import text/markdown/escape (address, escape, filtered, is-safe)
+import text/markdown/map as map
 import text/markdown/output (Note, Output, back-links, push, push-all, push-line, refer)
 import text/markdown/output as output
 import text/markdown/scan (is-space, letter)
@@ -49,7 +49,7 @@ render how blocks = case flow how False True "" blocks (output/new blocks) of
     [] -> sb-finish html
     _ ->
       let
-        rounds = set/fold (\_ count -> count + 1) 0 notes
+        rounds = map/fold (\_ _ count -> count + 1) 0 notes
         (after, contents) = footnotes how rounds (Output { html = sb-new (), notes, count, waiting }) []
         start = sb-push-strs html ["<section class=\"footnotes\" data-footnotes>\n<ol>\n"]
         written = in-order how (list/reverse contents) (Output { ..after, html = start })

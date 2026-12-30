@@ -5,11 +5,11 @@
 import data/char as char
 import data/machine
 import data/option as option
-import data/set (Bin, Set, Tip)
-import data/set as set
 import data/string as string
 
 import text/markdown/fold (push-folded)
+import text/markdown/map (Map)
+import text/markdown/map as map
 import text/markdown/scan (
   Found, destination, is-gap, is-space, label, skip-gaps, skip-spaces, title, unescaped
 )
@@ -18,38 +18,32 @@ import text/markdown/source (Source, byte, slice)
 export Reference (..), References, none, add, find, add-note, find-note
 export Definition (..), definition, note
 
--- | What a label stands for. `name` is what `name-of` gives for the label. A footnote has no
--- `url`.
-data Reference = { name: String, label: String, url: String, title: Option String }
+-- | What a label stands for. A footnote has no `url`.
+data Reference = { label: String, url: String, title: Option String }
 
-instance Ord_Reference: Ord Reference
-  (<) a b = a.name < b.name
-  (<=) a b = a.name <= b.name
-  (>) a b = a.name > b.name
-  (>=) a b = a.name >= b.name
-
--- | They're in balanced trees. The names come from the document, which could have a great many
--- that collide in a hash map.
-data References = { links: Set Reference, notes: Set Reference }
+-- | The keys are what `name-of` gives for the labels.
+data References = { links: Map String Reference, notes: Map String Reference }
 
 none: References
-none = References { links = set/empty, notes = set/empty }
+none = References { links = map/empty, notes = map/empty }
 
 -- | Add what a label stands for, unless it has been defined before.
 add: Definition -> References -> References
 add found references =
-  let reference = Reference { name = name-of found.label, label = found.label, url = found.url, title = found.title }
+  let reference = Reference { label = found.label, url = found.url, title = found.title }
   in References { ..references, links = with-first reference references.links }
 
 add-note: (label: String) -> References -> References
 add-note label references =
-  let reference = Reference { name = name-of label, label, url = "", title = None }
+  let reference = Reference { label, url = "", title = None }
   in References { ..references, notes = with-first reference references.notes }
 
-with-first: Reference -> Set Reference -> Set Reference
-with-first reference known = case named-in reference.name known of
-  Some _ -> known
-  None -> set/insert reference known
+with-first: Reference -> Map String Reference -> Map String Reference
+with-first reference known =
+  let name = name-of reference.label
+  in case map/lookup name known of
+    Some _ -> known
+    None -> map/insert name reference known
 
 -- | What the label of a link in a text stands for.
 find: Source -> (start: Nat) -> (end: Nat) -> References -> Option Reference
@@ -59,17 +53,9 @@ find source start end references = find-in references.links source start end
 find-note: Source -> (start: Nat) -> (end: Nat) -> References -> Option Reference
 find-note source start end references = find-in references.notes source start end
 
-find-in: Set Reference -> Source -> (start: Nat) -> (end: Nat) -> Option Reference
+find-in: Map String Reference -> Source -> (start: Nat) -> (end: Nat) -> Option Reference
 find-in known source start end =
-  if set/is-empty known then None else named-in (name-of (slice source start end)) known
-
-named-in: String -> Set Reference -> Option Reference
-named-in name known = case known of
-  Tip -> None
-  Bin _ found before after ->
-    if name < found.name then named-in name before
-    else if found.name < name then named-in name after
-    else Some found
+  if map/is-empty known then None else map/lookup (name-of (slice source start end)) known
 
 -- | The form in which labels are compared. Case is folded, each run of white space is one
 -- space, and there's none at either end.

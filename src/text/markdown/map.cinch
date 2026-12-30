@@ -1,0 +1,63 @@
+-- | An ordered map with the names of `data/map`, for keys that come from a document. That one
+-- isn't balanced, so a document could have keys in an order that makes it slow.
+
+#![deny(undeclared-diverges)]
+
+export Map, empty, is-empty, insert, lookup, fold
+
+-- | An AA tree. Each node has a level, which is 1 for the lowest ones. It's higher than the one
+-- of the node to its left, and of the second node to its right. The node to its right can have
+-- the same.
+data Map k v
+  | Tip: Map k v
+  | Bin: (level: Nat) -> k -> v -> Map k v -> Map k v -> Map k v
+
+empty: forall k v. Map k v
+empty = Tip
+
+is-empty: forall k v. Map k v -> Bool
+is-empty map = case map of
+  Tip -> True
+  Bin _ _ _ _ _ -> False
+
+-- | Add a value, in place of the one that the key has.
+insert: forall k v. (ord: Ord k) => k -> v -> Map k v -> Map k v
+insert key value map = case map of
+  Tip -> Bin 1 key value Tip Tip
+  Bin level middle held before after ->
+    if key < middle then split (skew (Bin level middle held (insert key value before) after))
+    else if middle < key then split (Bin level middle held before (insert key value after))
+    else Bin level key value before after
+
+-- | Turn a node to the right if the one to its left has the same level.
+skew: forall k v. Map k v -> Map k v
+skew map = case map of
+  Bin level middle held (Bin low key value before between) after | low == level ->
+    Bin level key value before (Bin level middle held between after)
+  _ -> map
+
+-- | Raise the second of three nodes that have the same level.
+split: forall k v. Map k v -> Map k v
+split map = case map of
+  Bin level middle held before (Bin _ key value between after) | level-of after == level ->
+    Bin (level + 1) key value (Bin level middle held before between) after
+  _ -> map
+
+level-of: forall k v. Map k v -> Nat
+level-of map = case map of
+  Tip -> 0
+  Bin level _ _ _ _ -> level
+
+lookup: forall k v. (ord: Ord k) => k -> Map k v -> Option v
+lookup key map = case map of
+  Tip -> None
+  Bin _ middle held before after ->
+    if key < middle then lookup key before
+    else if middle < key then lookup key after
+    else Some held
+
+-- | Go over the entries, from the last key to the first.
+fold: forall k v b. (k -> v -> b -> b) -> b -> Map k v -> b
+fold step start map = case map of
+  Tip -> start
+  Bin _ key value before after -> fold step (step key value (fold step start after)) before
