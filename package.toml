@@ -3,5 +3,5 @@ name = "benswift/markdown"
 version = "0.1.0"
 
 modules = [
-  { name = "markdown", path = "src/markdown.cinch" },
+  { name = "text/markdown", path = "src/text/markdown.cinch" },
 ]

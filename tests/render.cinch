@@ -9,7 +9,7 @@ import effect/process as process
 import text/json as json
 import text/parse (Failed, Parsed)
 
-import markdown as markdown
+import text/markdown as markdown
 
 export main
 
