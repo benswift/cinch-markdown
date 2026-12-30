@@ -10,11 +10,13 @@ import data/bytes as bytes
 import text/markdown/block (document)
 import text/markdown/draft (finish)
 import text/markdown/html
+import text/markdown/lines
 import text/markdown/options
 import text/markdown/source as source
 import text/markdown/tree
 
 export module text/markdown/html
+export module text/markdown/lines
 export module text/markdown/options
 export module text/markdown/tree
 export parse, to-html
