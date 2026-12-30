@@ -35,7 +35,9 @@ web-address: Bytes -> (before: U8) -> (floor: Nat) -> (end: Nat) -> (at: Nat) ->
 web-address bytes before floor end at =
   if byte bytes at == 58 then
     let start = before-letters bytes floor at
-    in if list/any (is-scheme start) ["http", "https", "ftp"] then web start (at + 3) "" else None
+    in if list/any (is-scheme start) ["http", "https", "ftp"] && can-start-domain (byte bytes (at + 3)) then
+         web start (at + 3) ""
+       else None
   else
     let start = nat/saturating-sub at 3
     in if floor <= start && can-come-before (if floor < start then byte bytes (start - 1) else before) then
@@ -49,6 +51,9 @@ web-address bytes before floor end at =
         let last = trimmed bytes start (skip-address bytes end after)
         in Some (Address { start, end = last, prefix })
         else None
+
+can-start-domain: U8 -> Bool
+can-start-domain b = is-word b || 128 <= b
 
 -- | What can come before `www.`: white space, or a mark of emphasis or a bracket.
 can-come-before: U8 -> Bool

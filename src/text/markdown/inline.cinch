@@ -18,9 +18,9 @@ import text/markdown/options (Options)
 import text/markdown/reference (References)
 import text/markdown/reference as reference
 import text/markdown/scan (
-  Found, before-gaps, close-tag, code-after, code-before, destination, entity, find-any, is-control,
-  is-letter, is-punctuation, is-punctuation-code, is-space-code, is-word, label, open-tag, skip-run,
-  skip-spaces, starts-with, title, unescaped
+  Found, before-gaps, before-run, close-tag, code-after, code-before, destination, entity, find-any,
+  is-control, is-letter, is-punctuation, is-punctuation-code, is-space-code, is-word, label,
+  open-tag, skip-run, skip-spaces, starts-with, title, unescaped
 )
 import text/markdown/source (Content, after-ending, byte, later, slice, span-in)
 import text/markdown/tree (
@@ -67,7 +67,7 @@ through options references content end at state =
   if at < end then
     let next = skip-text options content.source.bytes end at
     in if at < next then through options references content end next (with-token (Plain at next) state)
-       else case special references content at state of
+       else case special options references content at state of
          (after, changed) ->
            let next = later (at + 1) after
            in through options references content end next changed
@@ -97,8 +97,8 @@ with-token: Token -> State -> State
 with-token token state = State { ..state, tokens = token : state.tokens, size = state.size + 1 }
 
 -- | Read a character that can start something, and return the place after what it does start.
-special: References -> Content -> (at: Nat) -> State -> (Nat, State)
-special references content at state = case byte content.source.bytes at of
+special: Options -> References -> Content -> (at: Nat) -> State -> (Nat, State)
+special options references content at state = case byte content.source.bytes at of
   10 -> line-ending content at state
   13 -> line-ending content at state
   38 -> case entity content.source.bytes content.end at of
@@ -111,7 +111,7 @@ special references content at state = case byte content.source.bytes at of
   92 -> backslash content at state
   93 -> close-bracket references content at state
   96 -> backticks content at state
-  _ -> marks content at state
+  _ -> marks options.strikethrough content at state
 
 as-text: (at: Nat) -> (next: Nat) -> State -> (Nat, State)
 as-text at next state = (next, with-token (Plain at next) state)
@@ -131,9 +131,8 @@ line-ending content at state =
         if from < start then State { ..state, tokens = Plain from start : rest }
         else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
       _ -> state
-    ending = if next == at + 1 && byte bytes at == 10 then Plain at next else Decoded at next "\n"
     shows = start + 2 <= at && byte bytes (nat/saturating-sub at 1) == 32 && byte bytes (nat/saturating-sub at 2) == 32
-  in (next, with-token (if shows then Node 0 (Break (span-in content start next)) else ending) before)
+  in (next, with-token (if shows then Node 0 (Break (span-in content start next)) else Plain at next) before)
 
 backslash: Content -> (at: Nat) -> State -> (Nat, State)
 backslash content at state =
@@ -164,14 +163,17 @@ backticks content at state =
     None -> as-text at (at + 1) known
 
 -- | Marks of emphasis. What's on either side of them says whether they can open and close it.
-marks: Content -> (at: Nat) -> State -> (Nat, State)
-marks content at state =
+-- Tildes don't count there if they're marks too, so `a**~~b~~**` is strong and struck out, as
+-- on GitHub.
+marks: (tildes: Bool) -> Content -> (at: Nat) -> State -> (Nat, State)
+marks tildes content at state =
   let
     bytes = content.source.bytes
     mark = byte bytes at
     next = skip-run bytes mark content.end at
-    before = code-before bytes content.start at
-    after = code-after bytes content.end next
+    skips = tildes && mark /= 126
+    before = code-before bytes content.start (if skips then before-run bytes 126 content.start at else at)
+    after = code-after bytes content.end (if skips then skip-run bytes 126 content.end next else next)
     count = nat/saturating-sub next at
     space-before = is-space-code before
     space-after = is-space-code after

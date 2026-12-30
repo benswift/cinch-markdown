@@ -14,18 +14,20 @@ export Piece (..), add, together
 export Content (..), Origin (..), content, span-in, line-limit, after-ending, later
 
 -- | A text. `slice` cuts parts from the `String` without checking them, and the parser reads
--- the bytes.
-data Source = { text: String, bytes: Bytes, has-nul: Bool }
+-- the bytes. It's `plain` if it has no NUL and no carriage return, which `slice` replaces.
+data Source = { text: String, bytes: Bytes, plain: Bool }
 
 new: String -> Source
 new text =
   let bytes = string/to-bytes text
-  in Source { text, bytes, has-nul = any-nul bytes 0 }
+  in Source { text, bytes, plain = is-plain bytes 0 }
 
-any-nul: Bytes -> Nat -> Bool
-any-nul bytes at =
-  if at < bytes/len bytes then bytes/get-u8 bytes at == 0 || any-nul bytes (at + 1)
-  else False
+is-plain: Bytes -> Nat -> Bool
+is-plain bytes at =
+  if at < bytes/len bytes then
+    let b = bytes/get-u8 bytes at
+    in b /= 0 && b /= 13 && is-plain bytes (at + 1)
+  else True
 
 -- | Where the text starts, after the byte order mark that there can be.
 start-of: Source -> Nat
@@ -37,20 +39,22 @@ start-of source =
 byte: Bytes -> Nat -> U8
 byte bytes at = if at < bytes/len bytes then bytes/get-u8 bytes at else 0
 
--- | A part of the text, with U+FFFD for each NUL, as the CommonMark spec says.
+-- | A part of the text, with a line feed for each line ending and, as the CommonMark spec says,
+-- U+FFFD for each NUL.
 slice: Source -> (start: Nat) -> (end: Nat) -> String
 slice source start end =
-  if source.has-nul then string/concat-all (between-nuls source start start end [])
-  else string/slice-bytes source.text start end
+  if source.plain then string/slice-bytes source.text start end
+  else string/concat-all (list/reverse (replaced source start start end []))
 
-between-nuls: Source -> (start: Nat) -> (at: Nat) -> (end: Nat) -> List String -> List String
-between-nuls source start at end parts =
-  if at < end then
-    if byte source.bytes at == 0 then
-      let part = string/slice-bytes source.text start at
-      in between-nuls source (at + 1) (at + 1) end ("\u{FFFD}" : part : parts)
-    else between-nuls source start (at + 1) end parts
-  else list/reverse (string/slice-bytes source.text start end : parts)
+replaced: Source -> (start: Nat) -> (at: Nat) -> (end: Nat) -> List String -> List String
+replaced source start at end parts =
+  if at < end then case byte source.bytes at of
+    0 -> replaced source (at + 1) (at + 1) end ("\u{FFFD}" : string/slice-bytes source.text start at : parts)
+    13 ->
+      let ending = if byte source.bytes (at + 1) == 10 then "" else "\n"
+      in replaced source (at + 1) (at + 1) end (ending : string/slice-bytes source.text start at : parts)
+    _ -> replaced source start (at + 1) end parts
+  else string/slice-bytes source.text start end : parts
 
 -- | The larger number, with proof that it's at least the first.
 later: (floor: Nat) -> Nat -> { r: Nat | floor <= r }
@@ -91,26 +95,24 @@ data Origin
   -- | What's before `at` is in the first one.
   | Split: (at: Nat) -> Origin -> Origin -> Origin
 
--- | The content that pieces make, which have the last one first. A line ending after the last
--- of them isn't part of it.
+-- | The content that pieces make, which have the last one first.
 content: Source -> List Piece -> Content
 content source pieces = case pieces of
   [Part start end] -> Content { source, start, end, origin = Same }
-  [Literal _, Part start end] -> Content { source, start, end, origin = Same }
   _ ->
     let
       (texts, origins) = laid-out source (list/reverse pieces) 0 [] []
       text = string/concat-all (list/reverse texts)
       bytes = string/to-bytes text
     in Content
-      { source = Source { text, bytes, has-nul = source.has-nul }
+      { source = Source { text, bytes, plain = source.plain }
       , start = 0
       , end = bytes/len bytes
       , origin = balanced 64 (list/reverse origins)
       }
 
--- | The text of each piece and the origin of each part, both with the last one first. A NUL
--- stays as it is, so that places after it still match.
+-- | The text of each piece and the origin of each part, both with the last one first. NULs and
+-- carriage returns stay as they are, so that places after them still match.
 laid-out: Source -> List Piece -> (at: Nat) -> List String -> List (Nat, Origin) -> (List String, List (Nat, Origin))
 laid-out source pieces at texts origins = case pieces of
   [] -> (texts, origins)

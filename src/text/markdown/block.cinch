@@ -113,7 +113,8 @@ data Leaf
 data Fence =
   { start: Nat, mark: U8, size: Nat, indent: Nat, info: String, lines: List Piece }
 
--- | An open block with its lines as they are. Blank lines at the end aren't part of it.
+-- | An open block with its lines as they are. Blank lines at the end of code aren't part of it,
+-- so `blanks` has the last ones until another line follows.
 data Raw = { start: Nat, end: Nat, lines: List Piece, blanks: List Piece }
 
 -- | An open table. `rows` has the last one first.
@@ -258,7 +259,9 @@ with-markup: Line -> Cursor -> Ending -> Raw -> State -> State
 with-markup line cursor ending raw state = case ending of
   html-block/BeforeBlank | is-blank line cursor -> close-leaf line.text state
   _ ->
-    let added = State { ..state, leaf = Markup ending (with-raw line cursor raw) }
+    let
+      more = Raw { ..raw, end = end-of line, lines = with-rest line cursor raw.lines }
+      added = State { ..state, leaf = Markup ending more }
     in if html-block/ends-at line.text.bytes line.limit cursor.first ending then
          close-leaf line.text (State { ..added, last = end-of line })
        else added
@@ -322,18 +325,22 @@ starts line room behind no-break cursor state =
     Underline level -> case defined line.text (State { ..state, leaf = NoLeaf }) (text-of state) of
       (Some content, rest) ->
         with-block (draft/Heading (Span { start = (span-in content content.start content.end).start, end = end-of line }) level content) rest
-      -- The line isn't an underline if all of the lines above it are definitions.
-      (None, rest) -> if 0 < room then starts line (room - 1) 0 no-break cursor rest else with-text line 0 cursor rest
+      -- The line isn't an underline if all of the lines above it are definitions. It can't be
+      -- an empty item either, as after any other text.
+      (None, rest) -> if level == 2 && is-break line cursor then with-break line cursor rest else with-text line 0 cursor rest
     HeadingStart level start end ->
       let content = Content { source = line.text, start, end, origin = source/Same }
       in with-block (draft/Heading (Span { start = cursor.first, end = end-of line }) level content) (cleared line behind state)
-    BreakStart ->
-      with-block (draft/Ready (tree/ThematicBreak (Span { start = cursor.first, end = end-of line }))) (cleared line behind state)
+    BreakStart -> with-break line cursor (cleared line behind state)
     FenceStart fence -> State { ..cleared line behind state, leaf = Fenced fence }
     MarkupStart ending ->
       let raw = Raw { start = cursor.at, end = 0, lines = [], blanks = [] }
       in with-markup line cursor ending raw (cleared line behind state)
     Nothing -> with-row line behind cursor state
+
+with-break: Line -> Cursor -> State -> State
+with-break line cursor state =
+  with-block (draft/Ready (tree/ThematicBreak (Span { start = cursor.first, end = end-of line }))) state
 
 has-text: State -> Bool
 has-text state = case state.leaf of
@@ -464,6 +471,10 @@ heading-end bytes start end =
   let mark = before-run bytes 35 start end
   in if start < mark then (if is-gap (byte bytes (mark - 1)) then before-gaps bytes start mark else end)
      else start
+
+is-break: Line -> Cursor -> Bool
+is-break line cursor = case after-marks line.text.bytes line.limit cursor.first 0 of
+  (stop, marks) -> line.limit <= stop && 3 <= marks
 
 -- | Go over the marks of a thematic break, and count them.
 after-marks: Bytes -> (limit: Nat) -> (at: Nat) -> (marks: Nat) -> (Nat, Nat)

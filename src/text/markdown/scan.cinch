@@ -154,6 +154,7 @@ in-angles bytes end start at =
     62 -> Some (Found { start, end = at, next = at + 1 })
     60 -> None
     10 -> None
+    13 -> None
     92 | is-punctuation (byte bytes (at + 1)) -> in-angles bytes end start (at + 2)
     _ -> in-angles bytes end start (at + 1)
   else None
