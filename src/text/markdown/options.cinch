@@ -27,7 +27,7 @@ common-mark = Options
   , front-matter = False
   }
 
--- | GitHub's extensions, and its footnotes. `Filtered` HTML is the one that isn't here.
+-- | GitHub's extensions, and its footnotes. Its filter for HTML is `Filtered`, in a `Renderer`.
 github: Options
 github = Options
   { tables = True

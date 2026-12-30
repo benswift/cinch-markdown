@@ -30,10 +30,12 @@ data Trust
   | Filtered: Trust
   | Trusted: Trust
 
+-- | The HTML for a node. If it's for a block and isn't the usual one, `render` adds a line
+-- ending to it.
 data Shown
   -- | What the specs have for the node
   | Usual: Shown
-  -- | This HTML, whatever is in the node
+  -- | This HTML, whatever is in the node. An empty text leaves the node out.
   | Instead: String -> Shown
   -- | What's in the node, with these tags in place of the usual ones
   | Tagged: (open: String) -> (close: String) -> Shown
@@ -160,19 +162,19 @@ table how columns header others out =
   in if list/is-empty others then head
      else push (rows how "<td" "</td>\n" columns others (push head "<tbody>\n")) "</tbody>\n"
 
--- | The rows of a table. `open` is what a cell starts with, up to where its alignment goes.
-rows: Renderer -> (open: String) -> (close: String) -> List Align -> List Row -> Output %1 -> Output
-rows how open close columns others out = case others of
+-- | The rows of a table. `before` is what a cell starts with, up to where its alignment goes.
+rows: Renderer -> (before: String) -> (after: String) -> List Align -> List Row -> Output %1 -> Output
+rows how before after columns others out = case others of
   [] -> out
   Row { span = _, cells } : rest ->
-    rows how open close columns rest (push (in-columns how open close columns cells (push out "<tr>\n")) "</tr>\n")
+    rows how before after columns rest (push (in-columns how before after columns cells (push out "<tr>\n")) "</tr>\n")
 
-in-columns: Renderer -> (open: String) -> (close: String) -> List Align -> List Cell -> Output %1 -> Output
-in-columns how open close columns cells out = case cells of
+in-columns: Renderer -> (before: String) -> (after: String) -> List Align -> List Cell -> Output %1 -> Output
+in-columns how before after columns cells out = case cells of
   [] -> out
   Cell { span = _, children } : rest ->
-    let start = push (push out open) (alignment columns)
-    in in-columns how open close (list/drop 1 columns) rest (push (inlines how children start) close)
+    let start = push (push out before) (alignment columns)
+    in in-columns how before after (list/drop 1 columns) rest (push (inlines how children start) after)
 
 -- | The rest of the tag for a cell in the first of some columns.
 alignment: List Align -> String

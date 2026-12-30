@@ -10,7 +10,8 @@ export Span (..), Block (..), Item (..), Row (..), Cell (..), Align (..), Format
 export Inline (..), block-span, inline-span, plain-text
 
 -- | Where a node is in the text that was parsed. Both numbers count bytes from its start, and
--- `end` is the first byte after the node.
+-- `end` is the first byte after the node. A block ends before the white space at the end of its
+-- last line.
 data Span = { start: Nat, end: Nat }
 
 data Block
@@ -27,7 +28,8 @@ data Block
   | Html: (span: Span) -> (value: String) -> Block
   -- | A definition such as `[label]: url "title"`. Links have it filled in already.
   | Definition: (span: Span) -> (label: String) -> (url: String) -> (title: Option String) -> Block
-  -- | Each row has as many cells as there are columns.
+  -- | Each row has a cell for each column. Only 500,000 are added to the short rows of a
+  -- document, and rows after that can have fewer.
   | Table: (span: Span) -> (columns: List Align) -> (header: Row) -> (rows: List Row) -> Block
   | FootnoteDefinition: (span: Span) -> (label: String) -> (children: List Block) -> Block
   -- | The text between the two lines that mark it. Only the first block can be one.
