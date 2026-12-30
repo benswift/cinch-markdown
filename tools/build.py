@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -120,32 +121,39 @@ def stage3(task: str, entry: Path, folder: Path) -> Path:
     return folder / "program.exe"
 
 
+MAKE = {"seed": seed, "stage3": stage3}
+
+
 def build(compiler: str, entry: Path, output: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="cinch-markdown.") as name:
-        make = {"seed": seed, "stage3": stage3}[compiler]
-        shutil.copy(make("build", entry.resolve(), Path(name)), output)
+        shutil.copy(MAKE[compiler]("build", entry.resolve(), Path(name)), output)
 
 
-def check(entry: Path) -> bool:
-    fine = True
-    for compiler in compilers():
+def check(entries: list[Path]) -> bool:
+    """Check each program on each compiler, several at the same time."""
+
+    def trouble(job: tuple[Path, str]) -> str | None:
+        entry, compiler = job
         with tempfile.TemporaryDirectory(prefix="cinch-markdown.") as name:
             try:
-                {"seed": seed, "stage3": stage3}[compiler](
-                    "check", entry.resolve(), Path(name)
-                )
-                print(f"ok {entry} on {compiler}")
+                MAKE[compiler]("check", entry.resolve(), Path(name))
             except BuildError as error:
-                print(f"FAILED {entry} on {compiler}\n{error}")
-                fine = False
-    return fine
+                return str(error)
+        return None
+
+    jobs = [(entry, compiler) for entry in entries for compiler in compilers()]
+    with ThreadPoolExecutor(6) as pool:
+        troubles = list(pool.map(trouble, jobs))
+    for (entry, compiler), found in zip(jobs, troubles, strict=True):
+        shown = f"{entry} on {compiler}"
+        print(f"ok {shown}" if found is None else f"FAILED {shown}\n{found}")
+    return all(found is None for found in troubles)
 
 
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["check", *files] if files:
-            fine = [check(Path(file)) for file in files]
-            return 0 if all(fine) else 1
+            return 0 if check([Path(file) for file in files]) else 1
         case ["build", compiler, file, output] if compiler in compilers():
             try:
                 build(compiler, Path(file), Path(output))

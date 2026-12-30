@@ -13,6 +13,7 @@ that list, and --show prints one example with what each compiler makes of it.
 
 import argparse
 import json
+import os
 import re
 import resource
 import subprocess
@@ -31,9 +32,15 @@ DATA = ROOT / ".work/data"
 PASSING = ROOT / "tests/passing.txt"
 FENCE = "`" * 32
 GITHUB = ["table", "strikethrough", "autolink", "tagfilter", "tasklist", "footnotes"]
-# The limits for one pathological document
+# The limit for one pathological document
 SECONDS = 5
-MEMORY = 16 << 30
+# As in upstream's tests of the library: a stack as small as a task's, and nothing leaked. The
+# heap has room for the largest document under CINCH_RC_DEBUG, which reuses no memory.
+SETTINGS = {
+    "CINCH_STACK_SIZE": "8M",
+    "CINCH_HEAP_LIMIT": "2G",
+    "CINCH_LEAK_CHECK": "1",
+}
 # How many programs run at once. More would make the times of pathological input unreliable.
 WORKERS = 6
 
@@ -128,11 +135,6 @@ def pathological(name: str) -> dict[str, tuple[str, re.Pattern[str]]]:
     return script.pathological
 
 
-def limit() -> None:
-    resource.setrlimit(resource.RLIMIT_AS, (MEMORY, MEMORY))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
 def render(program: Path, documents: list[Example], seconds: float) -> list[str] | str:
     """The HTML of each document, or what went wrong."""
     with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
@@ -148,7 +150,7 @@ def render(program: Path, documents: list[Example], seconds: float) -> list[str]
                 capture_output=True,
                 check=False,
                 timeout=seconds,
-                preexec_fn=limit,
+                env=os.environ | SETTINGS,
             )
         except subprocess.TimeoutExpired:
             return f"took more than {seconds} s"
@@ -205,6 +207,8 @@ def main() -> int:
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--show", nargs=2, metavar=("SUITE", "NUMBER"))
     options = parser.parse_args()
+    # A program that crashes leaves no core file
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     programs = {name: ROOT / f".work/render-{name}" for name in compilers()}
     with ThreadPoolExecutor() as pool:

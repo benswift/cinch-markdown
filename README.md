@@ -31,6 +31,9 @@ Cinch's compilers and compares its HTML with that of each example, byte for
 byte. Nine examples in GitHub's spec, which is based on CommonMark 0.29,
 contradict CommonMark 0.31.2. They don't count.
 
+The program runs with the settings of Cinch's own library tests: a stack of 8
+MB, which is what a task has, and a check that all memory is freed.
+
 ## Licence
 
 [Apache 2.0](LICENSE)
