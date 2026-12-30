@@ -2,55 +2,93 @@
 
 #![deny(undeclared-diverges)]
 
+import data/bytes as bytes
 import data/char as char
 import data/list as list
 import data/machine
+import data/string (Builder, sb-finish, sb-new, sb-push-str)
 import data/string as string
 
-import text/markdown/scan (is-space, is-word, letter, starts-with)
-import text/markdown/source (byte)
+import text/markdown/scan (is-space, is-word, letter, skip-until, starts-with)
+import text/markdown/source (byte, byte-at, from-word, to-word)
 
-export escape, address, is-safe, filtered
+export push-escaped, escape, address, is-safe, filtered
 
--- | A text with the characters escaped that mean something in HTML.
+-- | Add a text with the characters escaped that mean something in HTML.
+push-escaped: Builder %1 -> String -> Builder
+push-escaped html text = replaced skip-unescaped escaped-byte text html
+
 escape: String -> String
-escape text = replaced escaped-byte text
+escape text = sb-finish (push-escaped (sb-new ()) text)
+
+skip-unescaped: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-unescaped bytes end at = from-word (until-escaped bytes (to-word end) (to-word at))
+
+until-escaped: Bytes -> (end: I64) -> (at: I64) -> I64
+until-escaped bytes end at =
+  if at < end then case byte-at bytes at of
+    34 -> at
+    38 -> at
+    60 -> at
+    62 -> at
+    _ -> until-escaped bytes end (wrapping-add-i64 at 1)
+  else at
 
 escaped-byte: U8 -> String
 escaped-byte b = case b of
   34 -> "&quot;"
   38 -> "&amp;"
   60 -> "&lt;"
-  62 -> "&gt;"
-  _ -> ""
+  _ -> "&gt;"
 
 -- | An address for an attribute. Characters that a URL can't have are percent-encoded.
 address: String -> String
-address url = replaced address-byte url
+address url = sb-finish (replaced skip-unencoded encoded-byte url (sb-new ()))
 
-address-byte: U8 -> String
-address-byte b =
-  if is-word b then ""
-  else if b == 38 then "&amp;"
-  else if list/elem b [33, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 58, 59, 61, 63, 64, 95, 126] then ""
+skip-unencoded: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-unencoded bytes end at =
+  if at < end then (if can-stay (byte bytes at) then skip-unencoded bytes end (at + 1) else at) else at
+
+can-stay: U8 -> Bool
+can-stay b = is-word b || (35 <= b && b <= 47 && b /= 38) || (case b of
+  33 -> True
+  58 -> True
+  59 -> True
+  61 -> True
+  63 -> True
+  64 -> True
+  95 -> True
+  126 -> True
+  _ -> False)
+
+encoded-byte: U8 -> String
+encoded-byte b =
+  if b == 38 then "&amp;"
   else
     let
       digits = "0123456789ABCDEF"
       code = u32-to-nat (u8-to-u32 b)
-    in string/concat-all ["%", string/slice-bytes digits (code / 16) (code / 16 + 1), string/slice-bytes digits (code % 16) (code % 16 + 1)]
+      digit-of value = string/slice-bytes digits value (value + 1)
+    in string/concat-all ["%", digit-of (code / 16), digit-of (code % 16)]
 
--- | A text with something else in place of each byte that `other` has a text for.
-replaced: (U8 -> String) -> String -> String
-replaced other text = case parts other text (string/byte-length text) 0 0 [] of
-  [] -> text
-  found -> string/concat-all (list/reverse found)
+-- | Add a text with something else in place of some of its bytes. `skip` finds the next of them,
+-- and `other` has the text for it.
+replaced: (skip: Bytes -> Nat -> Nat -> Nat) -> (other: U8 -> String) -> String -> Builder %1 -> Builder
+replaced skip other text out =
+  let bytes = string/to-bytes text
+  in parts skip other text bytes (bytes/len bytes) 0 out
 
-parts: (U8 -> String) -> String -> (size: Nat) -> (start: Nat) -> (at: Nat) -> List String -> List String
-parts other text size start at done =
-  if at < size then case other (letter text at) of
-    "" -> parts other text size start (at + 1) done
-    new -> parts other text size (at + 1) (at + 1) (new : string/slice-bytes text start at : done)
-  else if list/is-empty done then [] else string/slice-bytes text start size : done
+parts:
+  (skip: Bytes -> Nat -> Nat -> Nat) -> (other: U8 -> String) -> String -> Bytes -> (size: Nat) -> (start: Nat) -> Builder %1
+  -> Builder
+parts skip other text bytes size start out =
+  if start < size then
+    let at = skip bytes size start
+    in if start <= at && at < size then
+         let before = sb-push-str out (string/slice-bytes text start at)
+         in parts skip other text bytes size (at + 1) (sb-push-str before (other (byte bytes at)))
+       else sb-push-str out (if start == 0 then text else string/slice-bytes text start size)
+  else out
 
 -- | Whether an address is relative, or for `http`, `https` or `mailto`. Others can run code.
 is-safe: (url: String) -> Bool
@@ -76,19 +114,16 @@ lowered text = string/pack (list/map char/to-lower-ascii (string/unpack text))
 -- | HTML in which tags such as `<script>` are text. They change how a browser reads what comes
 -- after them.
 filtered: String -> String
-filtered html =
-  let bytes = string/to-bytes html
-  in case unfiltered html bytes (string/byte-length html) 0 0 [] of
-    [] -> html
-    found -> string/concat-all (list/reverse found)
+filtered html = sb-finish (replaced skip-unfiltered escaped-byte html (sb-new ()))
 
-unfiltered: String -> Bytes -> (size: Nat) -> (start: Nat) -> (at: Nat) -> List String -> List String
-unfiltered html bytes size start at done =
-  if at < size then
-    if byte bytes at == 60 && is-filtered bytes size (if byte bytes (at + 1) == 47 then at + 2 else at + 1) then
-      unfiltered html bytes size (at + 1) (at + 1) ("&lt;" : string/slice-bytes html start at : done)
-    else unfiltered html bytes size start (at + 1) done
-  else if list/is-empty done then [] else string/slice-bytes html start size : done
+skip-unfiltered: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-unfiltered bytes end at =
+  if at < end then
+    let
+      open = skip-until bytes 60 end at
+      name = if byte bytes (open + 1) == 47 then open + 2 else open + 1
+    in if at <= open && not (is-filtered bytes end name) then skip-unfiltered bytes end (open + 1) else open
+  else at
 
 -- | Whether one of the tags has its name at a place.
 is-filtered: Bytes -> (size: Nat) -> (at: Nat) -> Bool

@@ -9,7 +9,7 @@ import text/show
 
 import text/markdown/escape (address, escape, filtered, is-safe)
 import text/markdown/map as map
-import text/markdown/output (Note, Output, back-links, push, push-all, push-line, refer)
+import text/markdown/output (Note, Output, back-links, push, push-all, push-line, push-text, refer)
 import text/markdown/output as output
 import text/markdown/scan (is-space, letter)
 import text/markdown/tree
@@ -82,33 +82,46 @@ on-new-line: (fresh: Bool) -> Output %1 -> Output
 on-new-line fresh out = if fresh then out else push out "\n"
 
 one: Renderer -> (lead: String) -> Block -> Output %1 -> Output
-one how lead block out =
-  let (open, close) = tags how.trust block
-  in push (inside how lead block (push-all out open)) close
+one how lead block out = push (inside how lead block (open how.trust block out)) (close how.trust block)
 
--- | The usual tags of a block.
-tags: Trust -> Block -> (List String, String)
-tags trust block = case block of
-  Paragraph _ _ -> (["<p>"], "</p>\n")
-  Heading _ level _ ->
-    let name = show level
-    in (["<h", name, ">"], string/concat-all ["</h", name, ">\n"])
-  ThematicBreak _ -> ([], "<hr />\n")
-  BlockQuote _ _ -> (["<blockquote>\n"], "</blockquote>\n")
-  BulletList _ _ _ -> (["<ul>\n"], "</ul>\n")
-  OrderedList _ start _ _ -> (if start == 1 then ["<ol>\n"] else ["<ol start=\"", show start, "\">\n"], "</ol>\n")
-  Code _ info _ -> (code-tag (language info), "</code></pre>\n")
-  Html _ _ -> case trust of
-    Untrusted -> (["<p>"], "</p>\n")
-    _ -> ([], "")
-  Table _ _ _ _ -> (["<table>\n"], "</table>\n")
-  _ -> ([], "")
+-- | Add the usual opening tag of a block.
+open: Trust -> Block -> Output %1 -> Output
+open trust block out = case block of
+  Paragraph _ _ -> push out "<p>"
+  Heading _ level _ -> push-all out ["<h", show level, ">"]
+  BlockQuote _ _ -> push out "<blockquote>\n"
+  BulletList _ _ _ -> push out "<ul>\n"
+  OrderedList _ 1 _ _ -> push out "<ol>\n"
+  OrderedList _ start _ _ -> push-all out ["<ol start=\"", show start, "\">\n"]
+  Code _ info _ -> open-code (language info) out
+  Html _ _ -> push out (if shows-html trust then "" else "<p>")
+  Table _ _ _ _ -> push out "<table>\n"
+  _ -> out
 
-code-tag: (name: String) -> List String
-code-tag name = case name of
-  "" -> ["<pre><code>"]
-  _ | string/has-prefix "language-" name -> ["<pre><code class=\"", escape name, "\">"]
-  _ -> ["<pre><code class=\"language-", escape name, "\">"]
+open-code: (name: String) -> Output %1 -> Output
+open-code name out = case name of
+  "" -> push out "<pre><code>"
+  _ | string/has-prefix "language-" name -> push-all out ["<pre><code class=\"", escape name, "\">"]
+  _ -> push-all out ["<pre><code class=\"language-", escape name, "\">"]
+
+-- | The usual closing tag of a block, or the only one.
+close: Trust -> Block -> String
+close trust block = case block of
+  Paragraph _ _ -> "</p>\n"
+  Heading _ level _ -> string/concat-all ["</h", show level, ">\n"]
+  ThematicBreak _ -> "<hr />\n"
+  BlockQuote _ _ -> "</blockquote>\n"
+  BulletList _ _ _ -> "</ul>\n"
+  OrderedList _ _ _ _ -> "</ol>\n"
+  Code _ _ _ -> "</code></pre>\n"
+  Html _ _ -> if shows-html trust then "" else "</p>\n"
+  Table _ _ _ _ -> "</table>\n"
+  _ -> ""
+
+shows-html: Trust -> Bool
+shows-html trust = case trust of
+  Untrusted -> False
+  _ -> True
 
 -- | What's in a block.
 inside: Renderer -> (lead: String) -> Block -> Output %1 -> Output
@@ -118,7 +131,7 @@ inside how lead block out = case block of
   BlockQuote _ children -> flow how False True "" children out
   BulletList _ tight items -> list-items how tight items out
   OrderedList _ _ tight items -> list-items how tight items out
-  Code _ _ value -> push out (escape value)
+  Code _ _ value -> push-text out value
   Html _ value -> push out (raw how.trust value)
   Table _ columns header others -> table how columns header others out
   _ -> out
@@ -143,32 +156,31 @@ box checked = case checked of
 
 table: Renderer -> List Align -> (header: Row) -> List Row -> Output %1 -> Output
 table how columns header others out =
-  let head = push (rows how "th" columns [header] (push out "<thead>\n")) "</thead>\n"
+  let head = push (rows how "<th" "</th>\n" columns [header] (push out "<thead>\n")) "</thead>\n"
   in if list/is-empty others then head
-     else push (rows how "td" columns others (push head "<tbody>\n")) "</tbody>\n"
+     else push (rows how "<td" "</td>\n" columns others (push head "<tbody>\n")) "</tbody>\n"
 
-rows: Renderer -> (tag: String) -> List Align -> List Row -> Output %1 -> Output
-rows how tag columns others out = case others of
+-- | The rows of a table. `open` is what a cell starts with, up to where its alignment goes.
+rows: Renderer -> (open: String) -> (close: String) -> List Align -> List Row -> Output %1 -> Output
+rows how open close columns others out = case others of
   [] -> out
   Row { span = _, cells } : rest ->
-    rows how tag columns rest (push (in-columns how tag columns cells (push out "<tr>\n")) "</tr>\n")
+    rows how open close columns rest (push (in-columns how open close columns cells (push out "<tr>\n")) "</tr>\n")
 
-in-columns: Renderer -> (tag: String) -> List Align -> List Cell -> Output %1 -> Output
-in-columns how tag columns cells out = case cells of
+in-columns: Renderer -> (open: String) -> (close: String) -> List Align -> List Cell -> Output %1 -> Output
+in-columns how open close columns cells out = case cells of
   [] -> out
   Cell { span = _, children } : rest ->
-    let (align, others) = case columns of
-          first : after -> (alignment first, after)
-          [] -> ("", [])
-    in in-columns how tag others rest
-         (push-all (inlines how children (push-all out ["<", tag, align, ">"])) ["</", tag, ">\n"])
+    let start = push (push out open) (alignment columns)
+    in in-columns how open close (list/drop 1 columns) rest (push (inlines how children start) close)
 
-alignment: Align -> String
-alignment align = case align of
-  Unset -> ""
-  Left -> " align=\"left\""
-  Center -> " align=\"center\""
-  Right -> " align=\"right\""
+-- | The rest of the tag for a cell in the first of some columns.
+alignment: List Align -> String
+alignment columns = case columns of
+  Left : _ -> " align=\"left\">"
+  Center : _ -> " align=\"center\">"
+  Right : _ -> " align=\"right\">"
+  _ -> ">"
 
 inlines: Renderer -> List Inline -> Output %1 -> Output
 inlines how children out = case children of
@@ -181,35 +193,43 @@ inlines how children out = case children of
 
 inline: Renderer -> Inline -> Output %1 -> Output
 inline how child out = case child of
-  Text _ value -> push out (escape value)
-  _ ->
-    let (open, close) = inline-tags how.trust child
-    in push (inside-inline how child (push-all out open)) close
+  Text _ value -> push-text out value
+  _ -> push (inside-inline how child (open-inline how.trust child out)) (close-inline how.trust child)
 
--- | The usual tags of an inline. The text of an image goes into an attribute of its tag.
-inline-tags: Trust -> Inline -> (List String, String)
-inline-tags trust child = case child of
-  Emphasis _ _ -> (["<em>"], "</em>")
-  Strong _ _ -> (["<strong>"], "</strong>")
-  Delete _ _ -> (["<del>"], "</del>")
-  InlineCode _ _ -> (["<code>"], "</code>")
-  Break _ -> ([], "<br />\n")
-  Link _ url title _ | can-show trust url -> (["<a href=\"", address url, "\"", title-attribute title, ">"], "</a>")
-  Image _ url title _ | can-show trust url ->
-    (["<img src=\"", address url, "\" alt=\""], string/concat-all ["\"", title-attribute title, " />"])
-  _ -> ([], "")
+-- | Add the usual opening tag of an inline. The text of an image goes into an attribute of its
+-- tag.
+open-inline: Trust -> Inline -> Output %1 -> Output
+open-inline trust child out = case child of
+  Emphasis _ _ -> push out "<em>"
+  Strong _ _ -> push out "<strong>"
+  Delete _ _ -> push out "<del>"
+  InlineCode _ _ -> push out "<code>"
+  Link _ url title _ | can-show trust url -> push-all out ["<a href=\"", address url, "\"", title-attribute title, ">"]
+  Image _ url _ _ | can-show trust url -> push-all out ["<img src=\"", address url, "\" alt=\""]
+  _ -> out
+
+close-inline: Trust -> Inline -> String
+close-inline trust child = case child of
+  Emphasis _ _ -> "</em>"
+  Strong _ _ -> "</strong>"
+  Delete _ _ -> "</del>"
+  InlineCode _ _ -> "</code>"
+  Break _ -> "<br />\n"
+  Link _ url _ _ | can-show trust url -> "</a>"
+  Image _ url title _ | can-show trust url -> string/concat-all ["\"", title-attribute title, " />"]
+  _ -> ""
 
 -- | What's in an inline.
 inside-inline: Renderer -> Inline -> Output %1 -> Output
 inside-inline how child out = case child of
-  Text _ value -> push out (escape value)
+  Text _ value -> push-text out value
   Emphasis _ children -> inlines how children out
   Strong _ children -> inlines how children out
   Delete _ children -> inlines how children out
-  InlineCode _ value -> push out (escape value)
+  InlineCode _ value -> push-text out value
   Break _ -> out
   Link _ _ _ children -> inlines how children out
-  Image _ _ _ children -> push out (escape (plain-text children))
+  Image _ _ _ children -> push-text out (plain-text children)
   InlineHtml _ value -> push out (raw how.trust value)
   FootnoteReference _ label -> refer label out
 

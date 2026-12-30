@@ -20,9 +20,11 @@ import text/markdown/reference as reference
 import text/markdown/scan (
   Found, before-gaps, before-run, close-tag, code-after, code-before, destination, entity, find-any,
   is-control, is-letter, is-punctuation, is-punctuation-code, is-space-code, is-word, label,
-  open-tag, skip-run, skip-spaces, starts-with, title, unescaped
+  open-tag, skip-run, skip-spaces, skip-until, starts-with, title, unescaped
 )
-import text/markdown/source (Content, after-ending, byte, later, slice, span-in)
+import text/markdown/source (
+  Content, after-ending, byte, byte-at, from-word, later, slice, span-in, to-word
+)
 import text/markdown/tree (
   Break, FootnoteReference, Image, Inline, InlineCode, InlineHtml, Link, Text
 )
@@ -76,21 +78,35 @@ through options references content end at state =
 -- | Skip text that can't be anything else.
 skip-text: Options -> Bytes -> (end: Nat) -> (at: Nat) -> Nat
 skip-text options bytes end at =
-  if at < end then case byte bytes at of
+  if at < end then
+    let
+      next = from-word (until-special bytes (to-word end) (to-word at))
+      is-text = case byte bytes next of
+        46 -> not (options.autolinks && is-web-mark bytes next)
+        58 -> not (options.autolinks && is-web-mark bytes next)
+        126 -> not options.strikethrough
+        _ -> False
+    in if is-text && at <= next then skip-text options bytes end (next + 1) else next
+  else at
+
+-- | Go to the next character that can start something.
+until-special: Bytes -> (end: I64) -> (at: I64) -> I64
+until-special bytes end at =
+  if at < end then case byte-at bytes at of
     10 -> at
     13 -> at
     38 -> at
     42 -> at
-    46 -> if options.autolinks && is-web-mark bytes at then at else skip-text options bytes end (at + 1)
-    58 -> if options.autolinks && is-web-mark bytes at then at else skip-text options bytes end (at + 1)
+    46 -> at
+    58 -> at
     60 -> at
     91 -> at
     92 -> at
     93 -> at
     95 -> at
     96 -> at
-    126 -> if options.strikethrough then at else skip-text options bytes end (at + 1)
-    _ -> skip-text options bytes end (at + 1)
+    126 -> at
+    _ -> until-special bytes end (wrapping-add-i64 at 1)
   else at
 
 with-token: Token -> State -> State
@@ -147,20 +163,29 @@ backslash content at state =
 backticks: Content -> (at: Nat) -> State -> (Nat, State)
 backticks content at state =
   let
-    ticks = case state.ticks of
-      Some known -> known
-      None -> all-ticks content.source.bytes content.end at
-    (found, rest) = ticks-at at ticks
-    known = State { ..state, ticks = Some rest }
-  in case found of
-    Some run -> case run.close of
-      Some close ->
-        let
-          next = close + run.size
-          text = code-text content.source (at + run.size) close
-        in (next, with-token (Node 0 (InlineCode (span-in content at next) text)) known)
-      None -> as-text at (at + run.size) known
-    None -> as-text at (at + 1) known
+    bytes = content.source.bytes
+    after = skip-run bytes 96 content.end at
+    size = nat/saturating-sub after at
+    close = skip-until bytes 96 content.end after
+  in if skip-run bytes 96 content.end close == close + size then code content at size close state
+     else
+       let
+         ticks = case state.ticks of
+           Some known -> known
+           None -> all-ticks bytes content.end at
+         (found, rest) = ticks-at at ticks
+         known = State { ..state, ticks = Some rest }
+       in case found of
+         Some (Ticks { start = _, size = _, close = Some further, less = _ }) -> code content at size further known
+         _ -> as-text at after known
+
+-- | The code between two runs of backticks that have the same size.
+code: Content -> (at: Nat) -> (size: Nat) -> (close: Nat) -> State -> (Nat, State)
+code content at size close state =
+  let
+    next = close + size
+    text = code-text content.source (at + size) close
+  in (next, with-token (Node 0 (InlineCode (span-in content at next) text)) state)
 
 -- | Marks of emphasis. What's on either side of them says whether they can open and close it.
 -- Tildes don't count there if they're marks too, so `a**~~b~~**` is strong and struck out, as
@@ -261,10 +286,14 @@ skip-local-part: Bytes -> (end: Nat) -> (at: Nat) -> Nat
 skip-local-part bytes end at =
   if at < end then
     let b = byte bytes at
-    in if is-word b || list/elem b [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 47, 61, 63, 94, 95, 96, 123, 124, 125, 126]
-       then skip-local-part bytes end (at + 1)
-       else at
+    in if is-word b || is-local-mark b then skip-local-part bytes end (at + 1) else at
   else at
+
+-- | One of the characters other than letters and digits that can come before the `@`.
+is-local-mark: U8 -> Bool
+is-local-mark b =
+  b == 33 || (35 <= b && b <= 39) || b == 42 || b == 43 || (45 <= b && b <= 47) || b == 61 || b == 63
+    || (94 <= b && b <= 96) || (123 <= b && b <= 126)
 
 domain-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
 domain-end bytes end at =

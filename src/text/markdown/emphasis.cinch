@@ -10,8 +10,8 @@ import data/machine
 import data/nat as nat
 import data/option as option
 
-import text/markdown/address (with-links)
-import text/markdown/source (Content, Literal, Part, Piece, span-in, together)
+import text/markdown/address (has-mark, with-links)
+import text/markdown/source (Content, Literal, Part, Piece, slice, span-in, together)
 import text/markdown/source as source
 import text/markdown/tree (Delete, Emphasis, Inline, Span, Strong, Text)
 
@@ -40,8 +40,13 @@ data Run = { mark: U8, start: Nat, count: Nat, size: Nat, opens: Bool, closes: B
 -- addresses in the text become links.
 inlines: (links: Bool) -> Content -> List Token -> (Nat, List Inline)
 inlines links content tokens =
-  let paired = pair links content tokens [] [] []
-  in (height-of paired, joined links content paired nothing [])
+  let paired = if list/any is-marks tokens then pair links content tokens [] [] [] else tokens
+  in (height-of paired, joined links content paired NoText [])
+
+is-marks: Token -> Bool
+is-marks token = case token of
+  Marks _ -> True
+  _ -> False
 
 height-of: List Token -> Nat
 height-of tokens = list/foldl higher 0 tokens
@@ -141,7 +146,7 @@ wrapped links content opener others closer used make tokens =
   let
     count = nat/saturating-sub opener.run.count used
     span = span-in content (opener.run.start + count) (closer.start + used)
-    node = Node (height-of tokens + 1) (make span (joined links content tokens nothing []))
+    node = Node (height-of tokens + 1) (make span (joined links content tokens NoText []))
   in if count == 0 then (others, node : opener.before)
      else (Opener { ..opener, run = Run { ..opener.run, count } } : others, [node])
 
@@ -155,34 +160,43 @@ flat openers after = case openers of
 onto: forall a. List a -> List a -> List a
 onto elements after = list/foldl (\rest element -> element : rest) after elements
 
--- | Text that hasn't become an inline yet. The pieces have the last one first.
-data Pending = { start: Nat, end: Nat, pieces: List Piece }
-
-nothing: Pending
-nothing = Pending { start = 0, end = 0, pieces = [] }
+-- | Text that hasn't become an inline yet.
+data Pending
+  | NoText: Pending
+  -- | A part of the text as it is
+  | OnePart: (start: Nat) -> (end: Nat) -> Pending
+  -- | What the text from one place to another becomes, with the last piece first
+  | Pieces: (start: Nat) -> (end: Nat) -> List Piece -> Pending
 
 -- | The inlines of some tokens. Text in several parts becomes one `Text`.
 joined: (links: Bool) -> Content -> List Token -> Pending -> (done: List Inline) -> List Inline
 joined links content tokens pending done = case tokens of
   [] -> list/reverse (with-pending links content pending done)
   token : rest -> case token of
-    Plain start end -> joined links content rest (longer start end (Part start end) pending) done
+    Plain start end -> joined links content rest (with-part start end pending) done
     Escaped at -> joined links content rest (longer at (at + 2) (Part (at + 1) (at + 2)) pending) done
     Decoded start end text -> joined links content rest (longer start end (Literal text) pending) done
-    Marks run ->
-      let end = run.start + run.count
-      in joined links content rest (longer run.start end (Part run.start end) pending) done
-    Node _ inline -> joined links content rest nothing (inline : with-pending links content pending done)
+    Marks run -> joined links content rest (with-part run.start (run.start + run.count) pending) done
+    Node _ inline -> joined links content rest NoText (inline : with-pending links content pending done)
+
+with-part: (start: Nat) -> (end: Nat) -> Pending -> Pending
+with-part start end pending = case pending of
+  NoText -> OnePart start end
+  OnePart from until | until == start -> OnePart from end
+  _ -> longer start end (Part start end) pending
 
 longer: (start: Nat) -> (end: Nat) -> Piece -> Pending -> Pending
-longer start end piece pending = Pending
-  { start = if list/is-empty pending.pieces then start else pending.start
-  , end
-  , pieces = source/add piece pending.pieces
-  }
+longer start end piece pending = case pending of
+  NoText -> Pieces start end [piece]
+  OnePart from until -> Pieces from end (source/add piece [Part from until])
+  Pieces from _ pieces -> Pieces from end (source/add piece pieces)
 
 with-pending: (links: Bool) -> Content -> Pending -> List Inline -> List Inline
-with-pending links content pending done =
-  if list/is-empty pending.pieces then done
-  else if links then with-links content pending.start pending.end pending.pieces done
-  else Text (span-in content pending.start pending.end) (together content.source pending.pieces) : done
+with-pending links content pending done = case pending of
+  NoText -> done
+  OnePart start end ->
+    if links && has-mark content.source.bytes end start then with-links content start end [Part start end] done
+    else Text (span-in content start end) (slice content.source start end) : done
+  Pieces start end pieces ->
+    if links then with-links content start end pieces done
+    else Text (span-in content start end) (together content.source pieces) : done

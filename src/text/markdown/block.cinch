@@ -18,7 +18,7 @@ import text/markdown/options (Options)
 import text/markdown/reference (References)
 import text/markdown/reference as reference
 import text/markdown/scan (
-  before-gaps, before-run, digit, has-byte, is-digit, is-gap, skip-digits, skip-gaps, skip-run,
+  before-gaps, before-run, digit, is-digit, is-gap, skip-digits, skip-gaps, skip-run, skip-until,
   unescaped
 )
 import text/markdown/source (
@@ -55,12 +55,11 @@ document options text =
       , depth = 0
       , leaf = NoLeaf
       , outer = Some Anything
-      , last = 0
       , references = reference/none
       , spare = max-added
       }
-    last = through text (bytes/len text.bytes) first start
-    end = close-leaf text (close-frames text last.depth last)
+    (last, state) = through text (bytes/len text.bytes) first 0 start
+    end = close-leaf text last (close-frames text last state.depth state)
   in (list/reverse end.here.done, end.references)
 
 -- | What has been read so far. `here` is the innermost open container, and `around` has the
@@ -73,8 +72,6 @@ data State =
   , leaf: Leaf
   -- | What the next line has to match, or `None` if the containers have changed
   , outer: Option Outer
-  -- | The end of the last line, without the white space there
-  , last: Nat
   , references: References
   -- | How many cells can still be added to tables
   , spare: Nat
@@ -158,8 +155,9 @@ space-of outer = case outer of
   AfterSpace _ _ all _ -> all
   BlankOnly -> Some 0
 
--- | A line of the text. `limit` is where its line ending is, and `next` is after that.
-data Line = { text: Source, start: Nat, limit: Nat, next: Nat }
+-- | A line of the text. `limit` is where its line ending is, and `next` is after that. `last` is
+-- the end of the line before it, without the white space there.
+data Line = { text: Source, start: Nat, limit: Nat, next: Nat, last: Nat }
 
 -- | A place in a line. `column` is where it shows, with a tab stop every four columns. A marker
 -- can take part of a tab, and the place is `in-tab` then. `first` is the first byte from there
@@ -167,16 +165,16 @@ data Line = { text: Source, start: Nat, limit: Nat, next: Nat }
 data Cursor = { at: Nat, column: Nat, in-tab: Bool, first: Nat, first-column: Nat }
 
 cursor-at: Line -> (at: Nat) -> (column: Nat) -> Cursor
-cursor-at line at column = case after-space line.text.bytes line.limit at column of
-  (first, first-column) -> Cursor { at, column, in-tab = False, first, first-column }
+cursor-at line at column = before-space line.text.bytes line.limit at column at column
 
-after-space: Bytes -> (limit: Nat) -> (at: Nat) -> (column: Nat) -> (Nat, Nat)
-after-space bytes limit at column =
-  if at < limit then case byte bytes at of
-    32 -> after-space bytes limit (at + 1) (column + 1)
-    9 -> after-space bytes limit (at + 1) ((column / 4 + 1) * 4)
-    _ -> (at, column)
-  else (at, column)
+before-space:
+  Bytes -> (limit: Nat) -> (at: Nat) -> (column: Nat) -> (first: Nat) -> (first-column: Nat) -> Cursor
+before-space bytes limit at column first first-column =
+  if first < limit then case byte bytes first of
+    32 -> before-space bytes limit at column (first + 1) (first-column + 1)
+    9 -> before-space bytes limit at column (first + 1) ((first-column / 4 + 1) * 4)
+    _ -> Cursor { at, column, in-tab = False, first, first-column }
+  else Cursor { at, column, in-tab = False, first, first-column }
 
 indent-of: Cursor -> Nat
 indent-of cursor = nat/saturating-sub cursor.first-column cursor.column
@@ -201,27 +199,28 @@ advance line columns cursor =
 after-quote: Line -> Cursor -> Cursor
 after-quote line cursor = advance line 1 (cursor-at line (cursor.first + 1) (cursor.first-column + 1))
 
-through: Source -> (end: Nat) -> (at: Nat) -> State -> State
-through text end at state =
+-- | Read the lines from a place on. The result has the end of the last one, too.
+through: Source -> (end: Nat) -> (at: Nat) -> (last: Nat) -> State -> (Nat, State)
+through text end at last state =
   if at < end then
     let
       limit = line-limit text.bytes end at
       next = after-ending text.bytes limit
       -- workaround: record-in-tail-call
-      line = Line { text, start = at, limit, next }
-    in if at < next then through text end next (with-line line state) else state
-  else state
+      line = Line { text, start = at, limit, next, last }
+    in if at < next then through text end next (end-of line) (with-line line state) else (last, state)
+  else (last, state)
 
 with-line: Line -> State -> State
-with-line line state =
-  let
-    outer = case state.outer of
-      Some known -> known
-      None -> outer-of state
-    (behind, cursor) = matched line outer (cursor-at line line.start 0)
-    known = State { ..state, outer = Some outer }
-    read = if behind == 0 then inside line cursor known else beside line behind cursor known
-  in State { ..read, last = before-gaps line.text.bytes line.start line.limit }
+with-line line state = case state.outer of
+  Some outer -> with-line-in line outer state
+  None ->
+    let outer = outer-of state
+    in with-line-in line outer (State { ..state, outer = Some outer })
+
+with-line-in: Line -> Outer -> State -> State
+with-line-in line outer state = case matched line outer (cursor-at line line.start 0) of
+  (behind, cursor) -> if behind == 0 then inside line cursor state else beside line behind cursor state
 
 -- | How many of the containers a line isn't in, and the place after what it matches of the
 -- others.
@@ -244,7 +243,7 @@ matched line outer cursor = case outer of
 inside: Line -> Cursor -> State -> State
 inside line cursor state = case state.leaf of
   Fenced fence ->
-    if ends-fence line cursor fence then close-leaf line.text (State { ..state, last = end-of line })
+    if ends-fence line cursor fence then close-leaf line.text (end-of line) state
     else
       let lines = with-rest line (advance line fence.indent cursor) fence.lines
       in State { ..state, leaf = Fenced (Fence { ..fence, lines }) }
@@ -257,13 +256,13 @@ inside line cursor state = case state.leaf of
 
 with-markup: Line -> Cursor -> Ending -> Raw -> State -> State
 with-markup line cursor ending raw state = case ending of
-  html-block/BeforeBlank | is-blank line cursor -> close-leaf line.text state
+  html-block/BeforeBlank | is-blank line cursor -> close-leaf line.text line.last state
   _ ->
     let
       more = Raw { ..raw, end = end-of line, lines = with-rest line cursor raw.lines }
       added = State { ..state, leaf = Markup ending more }
     in if html-block/ends-at line.text.bytes line.limit cursor.first ending then
-         close-leaf line.text (State { ..added, last = end-of line })
+         close-leaf line.text (end-of line) added
        else added
 
 -- | Read a line that starts something new, goes on with a paragraph or is blank. It isn't in
@@ -404,7 +403,7 @@ table-under line cursor lines state = do
     cells = table/cells line.text end start
   if same-size columns cells then
     let
-      before = close-leaf line.text (State { ..state, leaf = if list/is-empty above then NoLeaf else Text above })
+      before = close-leaf line.text line.last (State { ..state, leaf = if list/is-empty above then NoLeaf else Text above })
       header = Row { span = Span { start, end }, cells }
     in Some (State { ..before, leaf = Grid (Table { start, columns, header, rows = [] }) })
     else None
@@ -426,29 +425,31 @@ line-start bytes floor at =
 
 start-of: Line -> (behind: Nat) -> (no-break: Nat) -> Cursor -> State -> Start
 start-of line behind no-break cursor state =
-    case byte line.text.bytes cursor.first of
-      62 -> QuoteStart
-      35 -> heading line cursor
-      96 -> fence line cursor
-      126 -> fence line cursor
-      60 -> case html-block/start line.text line.limit cursor.first (has-text state) of
-        Some ending -> MarkupStart ending
-        None -> Nothing
-      61 -> if in-paragraph && is-underline line cursor then Underline 1 else Nothing
-      45 -> if in-paragraph && is-underline line cursor then Underline 2 else break-or-item
-      42 -> break-or-item
-      95 -> break-or-item
-      91 | state.options.footnotes -> case reference/note line.text line.limit cursor.first of
-        Some found -> NoteStart (slice line.text found.start found.end) found.next
-        None -> Nothing
-      _ -> item line cursor in-paragraph no-break
-  where
-    in-paragraph = behind == 0 && has-text state
-    break-or-item =
-      if cursor.first < no-break then item line cursor in-paragraph no-break
-      else case after-marks line.text.bytes line.limit cursor.first 0 of
-        (stop, marks) ->
-          if line.limit <= stop && 3 <= marks then BreakStart else item line cursor in-paragraph stop
+  let in-paragraph = behind == 0 && has-text state
+  in case byte line.text.bytes cursor.first of
+    62 -> QuoteStart
+    35 -> heading line cursor
+    96 -> fence line cursor
+    126 -> fence line cursor
+    60 -> case html-block/start line.text line.limit cursor.first (has-text state) of
+      Some ending -> MarkupStart ending
+      None -> Nothing
+    61 -> if in-paragraph && is-underline line cursor then Underline 1 else Nothing
+    45 ->
+      if in-paragraph && is-underline line cursor then Underline 2
+      else break-or-item line cursor in-paragraph no-break
+    42 -> break-or-item line cursor in-paragraph no-break
+    95 -> break-or-item line cursor in-paragraph no-break
+    91 | state.options.footnotes -> case reference/note line.text line.limit cursor.first of
+      Some found -> NoteStart (slice line.text found.start found.end) found.next
+      None -> Nothing
+    _ -> item line cursor in-paragraph no-break
+
+break-or-item: Line -> Cursor -> (in-paragraph: Bool) -> (no-break: Nat) -> Start
+break-or-item line cursor in-paragraph no-break =
+  if cursor.first < no-break then item line cursor in-paragraph no-break
+  else case after-marks line.text.bytes line.limit cursor.first 0 of
+    (stop, marks) -> if line.limit <= stop && 3 <= marks then BreakStart else item line cursor in-paragraph stop
 
 is-underline: Line -> Cursor -> Bool
 is-underline line cursor =
@@ -497,7 +498,7 @@ fence line cursor =
     after = skip-run bytes mark line.limit cursor.first
     size = nat/saturating-sub after cursor.first
     start = skip-gaps bytes line.limit after
-  in if size < 3 || (mark == 96 && has-byte bytes mark line.limit after) then Nothing
+  in if size < 3 || (mark == 96 && skip-until bytes mark line.limit after < line.limit) then Nothing
      else FenceStart (Fence
        { start = cursor.first
        , mark
@@ -574,7 +575,7 @@ with-item line behind start marker after needs state =
       in State { ..near, here = Frame { kind = InList again, start, done = [] }, outer = None }
     _ ->
       let listing = Listing { start, marker, needs, after, open = True, items = [] }
-      in open (InList listing) start (if 0 < behind then close-here line.text near else near)
+      in open (InList listing) start (if 0 < behind then close-here line.text line.last near else near)
 
 -- | The items of a list, last one first.
 items-of: Frame -> Listing -> List Item
@@ -604,18 +605,19 @@ with-block block state = State { ..state, here = Frame { ..state.here, done = bl
 
 -- | Close the block that's open, and the innermost `count` containers.
 cleared: Line -> (count: Nat) -> State -> State
-cleared line count state = close-leaf line.text (close-frames line.text count state)
+cleared line count state = close-leaf line.text line.last (close-frames line.text line.last count state)
 
-close-frames: Source -> (count: Nat) -> State -> State
-close-frames text count state =
-  if 0 < count then close-frames text (count - 1) (close-here text (close-leaf text state)) else state
+-- | Close the innermost containers. `last` is the end of the last line in them.
+close-frames: Source -> (last: Nat) -> (count: Nat) -> State -> State
+close-frames text last count state =
+  if 0 < count then close-frames text last (count - 1) (close-here text last (close-leaf text last state)) else state
 
-close-here: Source -> State -> State
-close-here text state = case state.around of
+close-here: Source -> (last: Nat) -> State -> State
+close-here text last state = case state.around of
   [] -> state
   parent : around -> State
     { ..state
-    , here = Frame { ..parent, done = with-closed text state.last state.here parent.done }
+    , here = Frame { ..parent, done = with-closed text last state.here parent.done }
     , around
     , depth = nat/saturating-sub state.depth 1
     , outer = None
@@ -650,8 +652,8 @@ is-spaced bytes spans = case spans of
 has-blank: Bytes -> (at: Nat) -> (end: Nat) -> Bool
 has-blank bytes at end = line-limit bytes end (after-ending bytes (line-limit bytes end at)) < end
 
-close-leaf: Source -> State -> State
-close-leaf text state =
+close-leaf: Source -> (last: Nat) -> State -> State
+close-leaf text last state =
   let closed = State { ..state, leaf = NoLeaf }
   in case state.leaf of
     NoLeaf -> state
@@ -659,12 +661,12 @@ close-leaf text state =
       (Some content, rest) -> with-block (draft/Paragraph (span-in content content.start content.end) content) rest
       (None, rest) -> rest
     Fenced fence ->
-      let span = Span { start = fence.start, end = state.last }
+      let span = Span { start = fence.start, end = last }
       in with-block (draft/Ready (tree/Code span fence.info (source/together text fence.lines))) closed
     Indented raw -> with-block (draft/Ready (tree/Code (raw-span raw) "" (source/together text raw.lines))) closed
     Markup _ raw -> with-block (draft/Ready (tree/Html (raw-span raw) (source/together text raw.lines))) closed
     Grid grid ->
-      let span = Span { start = grid.start, end = state.last }
+      let span = Span { start = grid.start, end = last }
       in with-block (draft/Table span grid.columns grid.header (list/reverse grid.rows)) closed
 
 raw-span: Raw -> Span

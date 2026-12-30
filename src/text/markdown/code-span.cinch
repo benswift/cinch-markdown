@@ -9,8 +9,10 @@ import data/string as string
 
 import text/markdown/map (Map)
 import text/markdown/map as map
-import text/markdown/scan (letter, skip-run)
-import text/markdown/source (Literal, Part, Piece, Source, after-ending, byte, line-limit, together)
+import text/markdown/scan (letter, skip-run, skip-until)
+import text/markdown/source (
+  Literal, Part, Piece, Source, after-ending, line-limit, slice, together
+)
 
 export Ticks (..), all-ticks, ticks-at, code-text
 
@@ -28,10 +30,9 @@ runs: Bytes -> (end: Nat) -> (at: Nat) -> List Seen -> List Seen
 runs bytes end at found =
   if at < end then
     let
-      next = skip-run bytes 96 end at
-      run = Seen { start = at, size = nat/saturating-sub next at }
-    in if at < next then runs bytes end next (run : found)
-       else runs bytes end (at + 1) found
+      start = skip-until bytes 96 end at
+      next = skip-run bytes 96 end start
+    in if at < next && start < next then runs bytes end next (Seen { start, size = next - start } : found) else found
   else found
 
 data Seen = { start: Nat, size: Nat }
@@ -62,7 +63,8 @@ ticks-at at ticks = case ticks of
 code-text: Source -> (start: Nat) -> (end: Nat) -> String
 code-text source start end =
   let
-    text = together source (lines source.bytes end start [])
+    has-lines = line-limit source.bytes end start < end
+    text = if has-lines then together source (lines source.bytes end start []) else slice source start end
     size = string/byte-length text
   in if letter text 0 == 32 && letter text (nat/saturating-sub size 1) == 32 && not (only-spaces text size 0) then
        string/slice-bytes text 1 (nat/saturating-sub size 1)

@@ -13,11 +13,13 @@ import data/string as string
 import data/unicode as unicode
 
 import text/markdown/scan (code-after, is-letter, is-space, is-space-code, is-word, starts-with)
-import text/markdown/source (Content, Piece, byte, slice, span-in, together)
+import text/markdown/source (
+  Content, Piece, byte, byte-at, from-word, slice, span-in, to-word, together
+)
 import text/markdown/source as source
 import text/markdown/tree (Inline, Link, Span, Text)
 
-export Address (..), is-web-mark, web-address, link, with-links
+export Address (..), is-web-mark, web-address, link, has-mark, with-links
 
 -- | An address. Its URL starts with `prefix`, which isn't in the text.
 data Address = { start: Nat, end: Nat, prefix: String }
@@ -74,10 +76,11 @@ domain-end bytes end start at clear periods =
     b ->
       if is-word b || b == 45 || (128 <= b && (b < 192 || is-host-code (code-after bytes end at))) then
         domain-end bytes end start (at + 1) clear periods
-      else ended
-  else ended
-  where
-    ended = if 2 <= clear || 10 < periods then Some at else None
+      else domain-to at clear periods
+  else domain-to at clear periods
+
+domain-to: (at: Nat) -> (clear: Nat) -> (periods: Nat) -> Option Nat
+domain-to at clear periods = if 2 <= clear || 10 < periods then Some at else None
 
 is-host-code: U32 -> Bool
 is-host-code code = not (is-space-code code) && (case char/from-u32 code of
@@ -162,10 +165,12 @@ domain-of-mail bytes end at periods =
     in if is-word b || b == 45 || b == 95 then domain-of-mail bytes end (at + 1) periods
        else if b == 46 && at + 1 < end && is-word (byte bytes (at + 1)) then
          domain-of-mail bytes end (at + 1) (periods + 1)
-       else ended
-  else ended
-  where
-    ended = if 0 < periods && is-letter (byte bytes (nat/saturating-sub at 1)) then Some at else None
+       else domain-of-mail-to bytes at periods
+  else domain-of-mail-to bytes at periods
+
+domain-of-mail-to: Bytes -> (at: Nat) -> (periods: Nat) -> Option Nat
+domain-of-mail-to bytes at periods =
+  if 0 < periods && is-letter (byte bytes (nat/saturating-sub at 1)) then Some at else None
 
 -- | Skip what can come after the domain in an XMPP address, such as `/room@example.com`.
 skip-resource: Bytes -> (end: Nat) -> (at: Nat) -> Nat
@@ -181,14 +186,26 @@ next-address text before floor end at =
   if at < end then
     let
       bytes = text.source.bytes
+      mark = from-word (until-mark bytes (to-word end) (to-word at))
       found =
-        if byte bytes at == 64 then mail-address bytes floor end at
-        else if is-web-mark bytes at && is-written text at then web-address bytes before floor end at
+        if end <= mark then None
+        else if byte bytes mark == 64 then mail-address bytes floor end mark
+        else if is-web-mark bytes mark && is-written text mark then web-address bytes before floor end mark
         else None
     in case found of
       Some address -> Some address
-      None -> next-address text before floor end (at + 1)
+      None -> if at <= mark then next-address text before floor end (mark + 1) else None
   else None
+
+-- | Go to the next character that every address of some kind has.
+until-mark: Bytes -> (end: I64) -> (at: I64) -> I64
+until-mark bytes end at =
+  if at < end then case byte-at bytes at of
+    46 -> at
+    58 -> at
+    64 -> at
+    _ -> until-mark bytes end (wrapping-add-i64 at 1)
+  else at
 
 -- | Whether a character is in the document as it is. An escape such as `http\://` keeps a web
 -- address from being a link. GitHub makes one of an email address all the same.
@@ -211,6 +228,17 @@ with-links content start end pieces done =
   in case next-address text before text.start text.end text.start of
     None -> Text span (together content.source pieces) : done
     Some address -> linked content text text.end span.end address text.start span.start done
+
+-- | Whether a part of a text can have an address in it. Most of them don't, and then there's no
+-- need to look any further.
+has-mark: Bytes -> (end: Nat) -> (at: Nat) -> Bool
+has-mark bytes end at =
+  if at < end then
+    let mark = from-word (until-mark bytes (to-word end) (to-word at))
+    in if at <= mark && mark < end then
+         byte bytes mark == 64 || is-web-mark bytes mark || has-mark bytes end (mark + 1)
+       else False
+  else False
 
 -- | Add the text up to an address, a link for that, and the rest. The text goes from `at` to
 -- `limit`, which are `from` and `end` in the document.

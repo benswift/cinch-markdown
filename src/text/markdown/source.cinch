@@ -5,11 +5,12 @@
 import data/bytes as bytes
 import data/list as list
 import data/machine
+import data/nat as nat
 import data/string as string
 
 import text/markdown/tree (Span)
 
-export Source (..), new, start-of, byte, slice
+export Source (..), new, start-of, byte, byte-at, to-word, from-word, slice
 export Piece (..), add, together
 export Content (..), Origin (..), content, span-in, line-limit, after-ending, later
 
@@ -20,13 +21,13 @@ data Source = { text: String, bytes: Bytes, plain: Bool }
 new: String -> Source
 new text =
   let bytes = string/to-bytes text
-  in Source { text, bytes, plain = is-plain bytes 0 }
+  in Source { text, bytes, plain = is-plain bytes (bytes/len-i64 bytes) 0 }
 
-is-plain: Bytes -> Nat -> Bool
-is-plain bytes at =
-  if at < bytes/len bytes then
-    let b = bytes/get-u8 bytes at
-    in b /= 0 && b /= 13 && is-plain bytes (at + 1)
+is-plain: Bytes -> (end: I64) -> (at: I64) -> Bool
+is-plain bytes end at =
+  if at < end then
+    let b = byte-at bytes at
+    in b /= 0 && b /= 13 && is-plain bytes end (wrapping-add-i64 at 1)
   else True
 
 -- | Where the text starts, after the byte order mark that there can be.
@@ -38,6 +39,18 @@ start-of source =
 #[inline(always)]
 byte: Bytes -> Nat -> U8
 byte bytes at = if at < bytes/len bytes then bytes/get-u8 bytes at else 0
+
+-- | The same for a place that's an `I64`. A step from one byte to the next takes about a
+-- quarter of the time then, so it's for the loops that go over all of a text.
+#[inline(always)]
+byte-at: Bytes -> I64 -> U8
+byte-at bytes at = if 0 <= at && at < bytes/len-i64 bytes then bytes/get-u8-at bytes at else 0
+
+to-word: Nat -> I64
+to-word at = if at <= 9223372036854775807 then nat/to-i64 at else 0
+
+from-word: I64 -> Nat
+from-word at = if 0 <= at then nat/from-i64 at else 0
 
 -- | A part of the text, with a line feed for each line ending and, as the CommonMark spec says,
 -- U+FFFD for each NUL.
@@ -77,12 +90,13 @@ add piece pieces = case pieces of
 -- | The text of the pieces, which have the last one first.
 together: Source -> List Piece -> String
 together source pieces = case pieces of
-    [Part start end] -> slice source start end
-    _ -> string/concat-all (list/foldl (\texts piece -> text-of piece : texts) [] pieces)
-  where
-    text-of piece = case piece of
-      Part start end -> slice source start end
-      Literal text -> text
+  [piece] -> text-of source piece
+  _ -> string/concat-all (list/foldl (\texts piece -> text-of source piece : texts) [] pieces)
+
+text-of: Source -> Piece -> String
+text-of source piece = case piece of
+  Part start end -> slice source start end
+  Literal text -> text
 
 -- | The text of a block, from `start` to `end`. It's a part of the document if all of its lines
 -- follow on from each other there, and a text of its own otherwise.
@@ -151,10 +165,13 @@ span-in content start end =
 
 -- | The place of the next line ending, or the end of the text.
 line-limit: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-line-limit bytes end at =
+line-limit bytes end at = from-word (ending-from bytes (to-word end) (to-word at))
+
+ending-from: Bytes -> (end: I64) -> (at: I64) -> I64
+ending-from bytes end at =
   if at < end then
-    let b = byte bytes at
-    in if b == 10 || b == 13 then at else line-limit bytes end (at + 1)
+    let b = byte-at bytes at
+    in if b == 10 || b == 13 then at else ending-from bytes end (wrapping-add-i64 at 1)
   else at
 
 -- | The place after a line ending. A carriage return and a line feed are one.

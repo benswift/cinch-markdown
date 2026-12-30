@@ -29,17 +29,17 @@ ends-at bytes limit at ending = case ending of
 -- can't interrupt a paragraph.
 start: Source -> (limit: Nat) -> (at: Nat) -> (in-paragraph: Bool) -> Option Ending
 start source limit at in-paragraph = case byte source.bytes (at + 1) of
-    33 -> declared
-    63 -> Some (AfterText ["?>"])
-    47 -> closing-tag source limit (at + 2) in-paragraph
-    _ -> opening-tag source limit (at + 1) in-paragraph
-  where
-    is-at text = starts-with source.bytes limit at text
-    declared =
-      if is-at "<!--" then Some (AfterText ["-->"])
-      else if is-at "<![CDATA[" then Some (AfterText ["]]>"])
-      else if is-letter (byte source.bytes (at + 2)) then Some (AfterText [">"])
-      else None
+  33 -> declaration source.bytes limit at
+  63 -> Some (AfterText ["?>"])
+  47 -> closing-tag source limit (at + 2) in-paragraph
+  _ -> opening-tag source limit (at + 1) in-paragraph
+
+declaration: Bytes -> (limit: Nat) -> (at: Nat) -> Option Ending
+declaration bytes limit at =
+  if starts-with bytes limit at "<!--" then Some (AfterText ["-->"])
+  else if starts-with bytes limit at "<![CDATA[" then Some (AfterText ["]]>"])
+  else if is-letter (byte bytes (at + 2)) then Some (AfterText [">"])
+  else None
 
 opening-tag: Source -> (limit: Nat) -> (at: Nat) -> (in-paragraph: Bool) -> Option Ending
 opening-tag source limit at in-paragraph =

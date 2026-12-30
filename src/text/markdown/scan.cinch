@@ -12,10 +12,10 @@ import data/string as string
 import data/unicode as unicode
 import text/html as html
 
-import text/markdown/source (Source, byte, later, slice)
+import text/markdown/source (Source, byte, byte-at, from-word, later, slice, to-word)
 
 export is-gap, is-space, is-letter, is-digit, is-word, is-punctuation, is-control
-export skip-gaps, skip-spaces, skip-digits, skip-run, before-gaps, before-run, has-byte, digit
+export skip-gaps, skip-spaces, skip-digits, skip-run, skip-until, before-gaps, before-run, digit
 export starts-with, find-any, letter
 export Found (..), label, destination, title, entity, unescaped
 export open-tag, close-tag, skip-name
@@ -83,9 +83,13 @@ before-run bytes b start end =
   if start < end then (if byte bytes (end - 1) == b then before-run bytes b start (end - 1) else end)
   else end
 
-has-byte: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Bool
-has-byte bytes b end at =
-  if at < end then byte bytes at == b || has-byte bytes b end (at + 1) else False
+-- | Skip to the next byte of one kind.
+skip-until: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
+skip-until bytes b end at = from-word (until bytes b (to-word end) (to-word at))
+
+until: Bytes -> U8 -> (end: I64) -> (at: I64) -> I64
+until bytes b end at =
+  if at < end then (if byte-at bytes at == b then at else until bytes b end (wrapping-add-i64 at 1)) else at
 
 lower: U8 -> U8
 lower b = if 65 <= b && b <= 90 then bit-or-u8 b 32 else b
@@ -166,11 +170,13 @@ bare bytes end start at open =
   if at < end then case byte bytes at of
     92 | is-punctuation (byte bytes (at + 1)) -> bare bytes end start (at + 2) open
     40 -> if open < 32 then bare bytes end start (at + 1) (open + 1) else None
-    41 -> if open == 0 then ended else bare bytes end start (at + 1) (open - 1)
-    b -> if b == 32 || is-control b then ended else bare bytes end start (at + 1) open
-  else ended
-  where
-    ended = if open == 0 && start < at then Some (Found { start, end = at, next = at }) else None
+    41 -> if open == 0 then bare-to start at open else bare bytes end start (at + 1) (open - 1)
+    b -> if b == 32 || is-control b then bare-to start at open else bare bytes end start (at + 1) open
+  else bare-to start at open
+
+-- | The destination that ends at a place, unless it's empty or a parenthesis is still open.
+bare-to: (start: Nat) -> (end: Nat) -> (open: Nat) -> Option Found
+bare-to start end open = if open == 0 && start < end then Some (Found { start, end, next = end }) else None
 
 -- | The title of a link, in quotation marks or parentheses.
 title: Bytes -> (end: Nat) -> (at: Nat) -> Option Found
@@ -314,10 +320,6 @@ skip-value bytes end at =
       let close = skip-until bytes quote end (at + 1)
       in if close < end then close + 1 else at
      else skip-bare-value bytes end at
-
-skip-until: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
-skip-until bytes b end at =
-  if at < end then (if byte bytes at == b then at else skip-until bytes b end (at + 1)) else at
 
 skip-bare-value: Bytes -> (end: Nat) -> (at: Nat) -> Nat
 skip-bare-value bytes end at = if at < end then case byte bytes at of

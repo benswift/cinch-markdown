@@ -7,13 +7,13 @@ import data/string (Builder, sb-new, sb-push-line, sb-push-str, sb-push-strs)
 import data/string as string
 import text/show
 
-import text/markdown/escape (address, escape)
+import text/markdown/escape (address, escape, push-escaped)
 import text/markdown/map (Map)
 import text/markdown/map as map
 import text/markdown/tree (Block, FootnoteDefinition)
 import text/markdown/tree as tree
 
-export Output (..), Note (..), new, push, push-all, push-line, refer, back-links
+export Output (..), Note (..), new, push, push-all, push-line, push-text, refer, back-links
 
 -- | `notes` has the footnotes by their label. `count` is how many have a number, and `waiting`
 -- has the ones of them that aren't in the HTML yet, last one first.
@@ -57,6 +57,11 @@ push-all out texts = case out of
 push-line: Output %1 -> String -> Output
 push-line out text = case out of
   Output { html, notes, count, waiting } -> Output { html = sb-push-line html text, notes, count, waiting }
+
+-- | Add a text, with the characters escaped that mean something in HTML.
+push-text: Output %1 -> String -> Output
+push-text out text = case out of
+  Output { html, notes, count, waiting } -> Output { html = push-escaped html text, notes, count, waiting }
 
 -- | Add a reference to a footnote. The first one gives it the next number. A label that has no
 -- footnote is text.
