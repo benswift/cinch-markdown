@@ -5,11 +5,14 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p .work/data
 
+# macOS may only have the second one.
+if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+
 get() {
     file=.work/data/$1
-    if [ ! -f "$file" ] || ! printf '%s  %s\n' "$2" "$file" | sha256sum -c --status; then
+    if [ ! -f "$file" ] || ! printf '%s  %s\n' "$2" "$file" | $sum -c --status; then
         curl -sSf "https://raw.githubusercontent.com/$3" -o "$file"
-        printf '%s  %s\n' "$2" "$file" | sha256sum -c --quiet
+        printf '%s  %s\n' "$2" "$file" | $sum -c
     fi
 }
 

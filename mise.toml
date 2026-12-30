@@ -26,13 +26,13 @@ run = "uv run tools/build.py test tests/library.cinch"
 
 [tasks.fmt]
 description = "Format the Cinch code"
-run = ".work/cinch/build/bootstrap/stage3/cinch fmt src tests"
+run = "sh tools/fmt.sh"
 
 [tasks.lint]
 description = "Check the scripts, the layout of the Cinch code, and every module on both compilers"
 run = [
   "shellcheck tools/*.sh",
   "uvx ruff check tools",
-  ".work/cinch/build/bootstrap/stage3/cinch fmt --check src tests",
-  "uv run tools/build.py check tests/*.cinch",
+  "sh tools/fmt.sh --check",
+  "uv run tools/build.py check tests/*.cinch examples/*.cinch",
 ]

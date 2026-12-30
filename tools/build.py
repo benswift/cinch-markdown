@@ -145,7 +145,11 @@ def build(compiler: str, entry: Path, output: Path) -> None:
 
 def tested(program: Path) -> None:
     done = subprocess.run(
-        [program], env=os.environ | SETTINGS, capture_output=True, text=True, check=False
+        [program],
+        env=os.environ | SETTINGS,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if done.returncode != 0:
         report = [one for one in done.stdout.splitlines() if not one.startswith("ok ")]
