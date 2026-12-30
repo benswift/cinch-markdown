@@ -10,9 +10,10 @@ import data/machine
 import data/nat as nat
 import data/option as option
 
+import text/markdown/address (with-links)
 import text/markdown/source (Content, Literal, Part, Piece, span-in, together)
 import text/markdown/source as source
-import text/markdown/tree (Emphasis, Inline, Span, Strong, Text)
+import text/markdown/tree (Delete, Emphasis, Inline, Span, Strong, Text)
 
 export Token (..), Run (..), max-height, inlines, onto
 
@@ -35,11 +36,12 @@ data Token
 -- many are left.
 data Run = { mark: U8, start: Nat, count: Nat, size: Nat, opens: Bool, closes: Bool }
 
--- | The inlines that tokens make, and how many levels of them there are.
-inlines: Content -> List Token -> (Nat, List Inline)
-inlines content tokens =
-  let paired = pair content tokens [] [] []
-  in (height-of paired, joined content paired nothing [])
+-- | The inlines that tokens make, and how many levels of them there are. `links` says whether
+-- addresses in the text become links.
+inlines: (links: Bool) -> Content -> List Token -> (Nat, List Inline)
+inlines links content tokens =
+  let paired = pair links content tokens [] [] []
+  in (height-of paired, joined links content paired nothing [])
 
 height-of: List Token -> Nat
 height-of tokens = list/foldl higher 0 tokens
@@ -61,21 +63,23 @@ type Floors = List (Nat, Nat)
 -- since the last opener, last one first.
 data Closed = { run: Run, openers: List Opener, inside: List Token, floors: Floors }
 
-pair: Content -> List Token -> List Opener -> (inside: List Token) -> Floors -> List Token
-pair content tokens openers inside floors = case tokens of
+pair: (links: Bool) -> Content -> List Token -> List Opener -> (inside: List Token) -> Floors -> List Token
+pair links content tokens openers inside floors = case tokens of
   [] -> flat openers (onto inside [])
   Marks run : rest ->
     let
-      closed = if run.closes then close content run run.count openers inside floors else Closed { run, openers, inside, floors }
+      closed =
+        if run.closes then close links content run run.count openers inside floors
+        else Closed { run, openers, inside, floors }
       opener = Opener { run = closed.run, before = closed.inside }
-    in if closed.run.count == 0 then pair content rest closed.openers closed.inside closed.floors
-       else if closed.run.opens then pair content rest (opener : closed.openers) [] closed.floors
-       else pair content rest closed.openers (Marks closed.run : closed.inside) closed.floors
-  token : rest -> pair content rest openers (token : inside) floors
+    in if closed.run.count == 0 then pair links content rest closed.openers closed.inside closed.floors
+       else if closed.run.opens then pair links content rest (opener : closed.openers) [] closed.floors
+       else pair links content rest closed.openers (Marks closed.run : closed.inside) closed.floors
+  token : rest -> pair links content rest openers (token : inside) floors
 
 -- | Close emphasis with the marks that are left of a run, from the nearest opener outwards.
-close: Content -> Run -> (count: Nat) -> List Opener -> (inside: List Token) -> Floors -> Closed
-close content run count openers inside floors =
+close: (links: Bool) -> Content -> Run -> (count: Nat) -> List Opener -> (inside: List Token) -> Floors -> Closed
+close links content run count openers inside floors =
   if 0 < count then
     let
       left = Run { ..run, count, start = run.start + nat/saturating-sub run.size count }
@@ -86,12 +90,15 @@ close content run count openers inside floors =
       Some opener ->
         let (others, tokens) = gathered opener.run.start openers inside []
         in if max-height <= height-of tokens then open
+           else if run.mark == 126 then
+             let (outer, within) = wrapped links content opener others left count Delete tokens
+             in Closed { run = Run { ..run, count = 0 }, openers = outer, inside = within, floors }
            else if 2 <= count && 2 <= opener.run.count then
-             let (outer, within) = wrapped content opener others left 2 Strong tokens
-             in close content run (count - 2) outer within floors
+             let (outer, within) = wrapped links content opener others left 2 Strong tokens
+             in close links content run (count - 2) outer within floors
            else
-             let (outer, within) = wrapped content opener others left 1 Emphasis tokens
-             in close content run (count - 1) outer within floors
+             let (outer, within) = wrapped links content opener others left 1 Emphasis tokens
+             in close links content run (count - 1) outer within floors
   else Closed { run = Run { ..run, count }, openers, inside, floors }
 
 -- | The kind of some closing marks, as far as it matters for finding an opener.
@@ -107,12 +114,14 @@ opener-for run floor openers = case openers of
     else if fits opener.run run then Some opener
     else opener-for run floor others
 
--- | The rule of the spec for marks that can both open and close emphasis: their sizes can't add
--- up to a multiple of 3, unless both are one.
+-- | Whether marks can close what others open. Tildes have to be as many. For the rest, it's the
+-- rule of the spec for marks that can both open and close emphasis: their sizes can't add up
+-- to a multiple of 3, unless both are one.
 fits: Run -> Run -> Bool
 fits opener closer =
   opener.mark == closer.mark
-    && (not (opener.closes || closer.opens) || closer.size % 3 == 0 || (opener.size + closer.size) % 3 /= 0)
+    && (if closer.mark == 126 then opener.size == closer.size
+      else not (opener.closes || closer.opens) || closer.size % 3 == 0 || (opener.size + closer.size) % 3 /= 0)
 
 -- | Take the openers from the stack up to the one that starts at a place. The tokens after it are
 -- in order.
@@ -126,13 +135,13 @@ gathered start openers inside after = case openers of
 -- | Make an inline of the tokens between an opener and a closer, with `used` marks of each. The
 -- marks nearest to the tokens go first.
 wrapped:
-  Content -> Opener -> List Opener -> (closer: Run) -> (used: Nat) -> (Span -> List Inline -> Inline) -> List Token
+  (links: Bool) -> Content -> Opener -> List Opener -> (closer: Run) -> (used: Nat) -> (Span -> List Inline -> Inline) -> List Token
   -> (List Opener, List Token)
-wrapped content opener others closer used make tokens =
+wrapped links content opener others closer used make tokens =
   let
     count = nat/saturating-sub opener.run.count used
     span = span-in content (opener.run.start + count) (closer.start + used)
-    node = Node (height-of tokens + 1) (make span (joined content tokens nothing []))
+    node = Node (height-of tokens + 1) (make span (joined links content tokens nothing []))
   in if count == 0 then (others, node : opener.before)
      else (Opener { ..opener, run = Run { ..opener.run, count } } : others, [node])
 
@@ -153,17 +162,17 @@ nothing: Pending
 nothing = Pending { start = 0, end = 0, pieces = [] }
 
 -- | The inlines of some tokens. Text in several parts becomes one `Text`.
-joined: Content -> List Token -> Pending -> (done: List Inline) -> List Inline
-joined content tokens pending done = case tokens of
-  [] -> list/reverse (with-pending content pending done)
+joined: (links: Bool) -> Content -> List Token -> Pending -> (done: List Inline) -> List Inline
+joined links content tokens pending done = case tokens of
+  [] -> list/reverse (with-pending links content pending done)
   token : rest -> case token of
-    Plain start end -> joined content rest (longer start end (Part start end) pending) done
-    Escaped at -> joined content rest (longer at (at + 2) (Part (at + 1) (at + 2)) pending) done
-    Decoded start end text -> joined content rest (longer start end (Literal text) pending) done
+    Plain start end -> joined links content rest (longer start end (Part start end) pending) done
+    Escaped at -> joined links content rest (longer at (at + 2) (Part (at + 1) (at + 2)) pending) done
+    Decoded start end text -> joined links content rest (longer start end (Literal text) pending) done
     Marks run ->
       let end = run.start + run.count
-      in joined content rest (longer run.start end (Part run.start end) pending) done
-    Node _ inline -> joined content rest nothing (inline : with-pending content pending done)
+      in joined links content rest (longer run.start end (Part run.start end) pending) done
+    Node _ inline -> joined links content rest nothing (inline : with-pending links content pending done)
 
 longer: (start: Nat) -> (end: Nat) -> Piece -> Pending -> Pending
 longer start end piece pending = Pending
@@ -172,7 +181,8 @@ longer start end piece pending = Pending
   , pieces = source/add piece pending.pieces
   }
 
-with-pending: Content -> Pending -> List Inline -> List Inline
-with-pending content pending done =
+with-pending: (links: Bool) -> Content -> Pending -> List Inline -> List Inline
+with-pending links content pending done =
   if list/is-empty pending.pieces then done
+  else if links then with-links content pending.start pending.end pending.pieces done
   else Text (span-in content pending.start pending.end) (together content.source pending.pieces) : done

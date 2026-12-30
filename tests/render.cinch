@@ -1,7 +1,9 @@
--- | Renders documents for tools/examples.py: `render FILE` reads a JSON array of objects with
--- the text of a document in `markdown`, and writes a JSON array of their HTML.
+-- | Renders documents for tools/examples.py: `render FILE` reads a JSON array of objects, and
+-- writes a JSON array with the HTML of each. An object has the text of a document in
+-- `markdown`, and the names of GitHub's extensions that it needs in `extensions`.
 
 import data/json (JArr, JArrEnd, JObj, JObjEnd, JStr, Json)
+import data/list as list
 import data/path as path
 import data/string as string
 import effect/fs as fs
@@ -16,17 +18,43 @@ export main
 rendered: Json -> Option Json
 rendered documents = case documents of
   JArr document rest -> do
-    source <-? field "markdown" document
+    text <-? field "markdown" document
+    extensions <-? field "extensions" document
     others <-? rendered rest
-    Some (JArr (JStr (markdown/render (markdown/usual markdown/Trusted) (markdown/parse source))) others)
+    source <-? string-of text
+    Some (JArr (JStr (html source (names extensions))) others)
   JArrEnd -> Some JArrEnd
   _ -> None
 
-field: String -> Json -> Option String
+html: String -> (extensions: List String) -> String
+html source extensions =
+  let
+    has name = list/elem name extensions
+    options = markdown/Options
+      { tables = has "table"
+      , strikethrough = has "strikethrough"
+      , autolinks = has "autolink"
+      , task-lists = has "tasklist"
+      , footnotes = has "footnotes"
+      , front-matter = False
+      }
+    trust = if has "tagfilter" then markdown/Filtered else markdown/Trusted
+  in markdown/render (markdown/usual trust) (markdown/parse options source)
+
+field: String -> Json -> Option Json
 field name object = case object of
-  JObj key (JStr text) _ | key == name -> Some text
-  JObj _ _ rest -> field name rest
+  JObj key value rest -> if key == name then Some value else field name rest
   _ -> None
+
+string-of: Json -> Option String
+string-of value = case value of
+  JStr text -> Some text
+  _ -> None
+
+names: Json -> List String
+names values = case values of
+  JArr (JStr name) rest -> name : names rest
+  _ -> []
 
 main: [IO] Int
 main = do

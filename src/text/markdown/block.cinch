@@ -9,10 +9,12 @@ import data/nat as nat
 import data/option as option
 import data/string as string
 
-import text/markdown/draft (Block, Item, span-of)
+import text/markdown/draft (Block, Item, Row, span-of)
 import text/markdown/draft as draft
+import text/markdown/front-matter (front-matter)
 import text/markdown/html-block (Ending)
 import text/markdown/html-block as html-block
+import text/markdown/options (Options)
 import text/markdown/reference (References)
 import text/markdown/reference as reference
 import text/markdown/scan (
@@ -20,10 +22,11 @@ import text/markdown/scan (
   unescaped
 )
 import text/markdown/source (
-  Content, Literal, Part, Piece, Source, after-ending, byte, line-limit, span-in
+  Content, Literal, Part, Piece, Source, after-ending, byte, line-limit, slice, span-in
 )
 import text/markdown/source as source
-import text/markdown/tree (Span)
+import text/markdown/table as table
+import text/markdown/tree (Align, Span)
 import text/markdown/tree as tree
 
 export document
@@ -32,27 +35,39 @@ export document
 max-depth: Nat
 max-depth = 1000
 
--- | The blocks of a document, and what its links can refer to.
-document: Source -> (List Block, References)
-document text =
+-- | How many cells can be added to the rows of a document's tables that have too few. Without
+-- a limit, a small document could have a table with many columns and many short rows.
+max-added: Nat
+max-added = 500000
+
+-- | The blocks of a document, and what its links and footnotes can refer to.
+document: Options -> Source -> (List Block, References)
+document options text =
   let
+    top = source/start-of text
+    (matter, first) = case (if options.front-matter then front-matter text top else None) of
+      Some (found, next) -> ([draft/Ready found], next)
+      None -> ([], top)
     start = State
-      { here = Frame { kind = Root, start = 0, done = [] }
+      { options
+      , here = Frame { kind = Root, start = 0, done = matter }
       , around = []
       , depth = 0
       , leaf = NoLeaf
       , outer = Some Anything
       , last = 0
       , references = reference/none
+      , spare = max-added
       }
-    last = through text (bytes/len text.bytes) (source/start-of text) start
+    last = through text (bytes/len text.bytes) first start
     end = close-leaf text (close-frames text last.depth last)
   in (list/reverse end.here.done, end.references)
 
 -- | What has been read so far. `here` is the innermost open container, and `around` has the
 -- others, up to the document itself. `leaf` is the open block in `here` that isn't a container.
 data State =
-  { here: Frame
+  { options: Options
+  , here: Frame
   , around: List Frame
   , depth: Nat
   , leaf: Leaf
@@ -61,6 +76,8 @@ data State =
   -- | The end of the last line, without the white space there
   , last: Nat
   , references: References
+  -- | How many cells can still be added to tables
+  , spare: Nat
   }
 
 -- | An open container. `done` has its finished blocks, last one first. In a list, they're the
@@ -71,6 +88,8 @@ data Kind
   | Root: Kind
   | Quote: Kind
   | InList: Listing -> Kind
+  -- | A footnote. `after` is where its marker ends.
+  | Note: (label: String) -> (after: Nat) -> Kind
 
 -- | An open list. Lines need an indentation of `needs` columns to be in its open item. `after`
 -- is where the marker of the item ends. An item without any text ends at a blank line, and then
@@ -88,6 +107,7 @@ data Leaf
   | Fenced: Fence -> Leaf
   | Indented: Raw -> Leaf
   | Markup: Ending -> Raw -> Leaf
+  | Grid: Table -> Leaf
 
 -- | An open block of code between fences.
 data Fence =
@@ -95,6 +115,9 @@ data Fence =
 
 -- | An open block with its lines as they are. Blank lines at the end aren't part of it.
 data Raw = { start: Nat, end: Nat, lines: List Piece, blanks: List Piece }
+
+-- | An open table. `rows` has the last one first.
+data Table = { start: Nat, columns: List Align, header: Row, rows: List Row }
 
 -- | What a line has to match to be in the open containers, from the outermost one. `behind`
 -- counts a container and the ones inside of it, which the line isn't in if it doesn't match.
@@ -113,9 +136,12 @@ around-inner inner frame = case frame.kind of
   Root -> inner
   Quote -> AfterMark (behind-of inner + 1) inner
   InList listing ->
-    if listing.open then
-      AfterSpace (behind-of inner + 1) listing.needs (option/map (\all -> all + listing.needs) (space-of inner)) inner
-    else BlankOnly
+    if listing.open then after-columns listing.needs inner else BlankOnly
+  Note _ _ -> after-columns 4 inner
+
+after-columns: Nat -> Outer -> Outer
+after-columns columns inner =
+  AfterSpace (behind-of inner + 1) columns (option/map (\all -> all + columns) (space-of inner)) inner
 
 behind-of: Outer -> Nat
 behind-of outer = case outer of
@@ -262,6 +288,7 @@ data Start
   | MarkupStart: Ending -> Start
   -- | `no-break` is a place that a thematic break can't get past from here.
   | ItemStart: Marker -> (after: Nat) -> (no-break: Nat) -> Start
+  | NoteStart: (label: String) -> (after: Nat) -> Start
   | Nothing: Start
 
 -- | Open what a line starts, one container after the other. Without any, it's text. `room` is
@@ -284,6 +311,14 @@ starts line room behind no-break cursor state =
         let (inner, needs) = item-space line cursor after
         in starts line (room - 1) 0 stop inner (with-item line behind cursor.first marker after needs state)
       else with-text line behind cursor state
+    NoteStart label after ->
+      if 0 < room then
+        let
+          marked = cursor-at line after (cursor.first-column + nat/saturating-sub after cursor.first)
+          near = cleared line behind state
+          known = State { ..near, references = reference/add-note label near.references }
+        in starts line (room - 1) 0 no-break (cursor-at line marked.first marked.first-column) (open (Note label after) cursor.first known)
+      else with-text line behind cursor state
     Underline level -> case defined line.text (State { ..state, leaf = NoLeaf }) (text-of state) of
       (Some content, rest) ->
         with-block (draft/Heading (Span { start = (span-in content content.start content.end).start, end = end-of line }) level content) rest
@@ -298,7 +333,7 @@ starts line room behind no-break cursor state =
     MarkupStart ending ->
       let raw = Raw { start = cursor.at, end = 0, lines = [], blanks = [] }
       in with-markup line cursor ending raw (cleared line behind state)
-    Nothing -> with-text line behind cursor state
+    Nothing -> with-row line behind cursor state
 
 has-text: State -> Bool
 has-text state = case state.leaf of
@@ -319,6 +354,69 @@ with-text line behind cursor state =
     Text lines -> State { ..state, leaf = Text (source/add piece lines) }
     _ -> State { ..cleared line behind state, leaf = Text [piece] }
 
+-- | Read a line that doesn't start any other block. It can be a row of a table, or the line
+-- under the header that makes a table of the text above it.
+with-row: Line -> (behind: Nat) -> Cursor -> State -> State
+with-row line behind cursor state = case state.leaf of
+  Grid grid | behind == 0 -> case table/cells line.text line.limit cursor.first of
+    [] -> with-text line behind cursor state
+    cells ->
+      let
+        end = end-of line
+        empty = Content { source = line.text, start = end, end, origin = source/Same }
+        (fitting, spare) = fitted grid.columns cells empty state.spare []
+        row = Row { span = Span { start = cursor.first, end }, cells = fitting }
+      in State { ..state, leaf = Grid (Table { ..grid, rows = row : grid.rows }), spare }
+  Text lines | behind == 0 && state.options.tables ->
+    case table-under line cursor lines state of
+      Some started -> started
+      None -> with-text line behind cursor state
+  _ -> with-text line behind cursor state
+
+-- | As many cells as there are columns. If there are fewer, `spare` is how many can be added.
+fitted: List Align -> List Content -> (empty: Content) -> (spare: Nat) -> List Content -> (List Content, Nat)
+fitted columns cells empty spare done = case columns of
+  [] -> (list/reverse done, spare)
+  _ : others -> case cells of
+    cell : rest -> fitted others rest empty spare (cell : done)
+    [] -> if 0 < spare then fitted others [] empty (spare - 1) (empty : done) else (list/reverse done, spare)
+
+-- | The table that a line starts with the last line of the text above it, if that has a cell for
+-- each column.
+table-under: Line -> Cursor -> List Piece -> State -> Option State
+table-under line cursor lines state = do
+  let bytes = line.text.bytes
+  columns <-? table/delimiters bytes line.limit cursor.first
+  (start, above) <-? case lines of
+    Part from until : rest ->
+      let start = line-start bytes from (before-gaps bytes from until)
+      in Some (start, if from < start then Part from start : rest else rest)
+    _ -> None
+  let
+    end = before-gaps bytes start line.start
+    cells = table/cells line.text end start
+  if same-size columns cells then
+    let
+      before = close-leaf line.text (State { ..state, leaf = if list/is-empty above then NoLeaf else Text above })
+      header = Row { span = Span { start, end }, cells }
+    in Some (State { ..before, leaf = Grid (Table { start, columns, header, rows = [] }) })
+    else None
+
+same-size: forall a b. List a -> List b -> Bool
+same-size these those = case these of
+  [] -> list/is-empty those
+  _ : rest -> case those of
+    _ : others -> same-size rest others
+    [] -> False
+
+-- | The start of the line that a place is on, or `floor` if that's later.
+line-start: Bytes -> (floor: Nat) -> (at: Nat) -> Nat
+line-start bytes floor at =
+  if floor < at then
+    let b = byte bytes (at - 1)
+    in if b == 10 || b == 13 then at else line-start bytes floor (at - 1)
+  else at
+
 start-of: Line -> (behind: Nat) -> (no-break: Nat) -> Cursor -> State -> Start
 start-of line behind no-break cursor state =
     case byte line.text.bytes cursor.first of
@@ -333,6 +431,9 @@ start-of line behind no-break cursor state =
       45 -> if in-paragraph && is-underline line cursor then Underline 2 else break-or-item
       42 -> break-or-item
       95 -> break-or-item
+      91 | state.options.footnotes -> case reference/note line.text line.limit cursor.first of
+        Some found -> NoteStart (slice line.text found.start found.end) found.next
+        None -> Nothing
       _ -> item line cursor in-paragraph no-break
   where
     in-paragraph = behind == 0 && has-text state
@@ -469,11 +570,14 @@ items-of: Frame -> Listing -> List Item
 items-of frame listing = if listing.open then item-of frame listing : listing.items else listing.items
 
 item-of: Frame -> Listing -> Item
-item-of frame listing = Item { span = Span { start = frame.start, end }, children = list/reverse frame.done }
-  where
-    end = case frame.done of
-      last : _ -> (span-of last).end
-      [] -> listing.after
+item-of frame listing =
+  Item { span = Span { start = frame.start, end = end-in frame listing.after }, children = list/reverse frame.done }
+
+-- | The end of the last block in a container, or of its marker if it's empty.
+end-in: Frame -> (after: Nat) -> Nat
+end-in frame after = case frame.done of
+  last : _ -> (span-of last).end
+  [] -> after
 
 open: Kind -> (start: Nat) -> State -> State
 open kind start state = State
@@ -510,6 +614,8 @@ with-closed: Source -> (last: Nat) -> Frame -> List Block -> List Block
 with-closed text last frame blocks = case frame.kind of
   Root -> blocks
   Quote -> draft/BlockQuote (Span { start = frame.start, end = last }) (list/reverse frame.done) : blocks
+  Note label after ->
+    draft/Footnote (Span { start = frame.start, end = end-in frame after }) label (list/reverse frame.done) : blocks
   InList listing ->
     let
       items = list/reverse (items-of frame listing)
@@ -546,6 +652,9 @@ close-leaf text state =
       in with-block (draft/Ready (tree/Code span fence.info (source/together text fence.lines))) closed
     Indented raw -> with-block (draft/Ready (tree/Code (raw-span raw) "" (source/together text raw.lines))) closed
     Markup _ raw -> with-block (draft/Ready (tree/Html (raw-span raw) (source/together text raw.lines))) closed
+    Grid grid ->
+      let span = Span { start = grid.start, end = state.last }
+      in with-block (draft/Table span grid.columns grid.header (list/reverse grid.rows)) closed
 
 raw-span: Raw -> Span
 raw-span raw = Span { start = raw.start, end = raw.end }

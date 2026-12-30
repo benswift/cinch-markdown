@@ -8,10 +8,13 @@ import data/nat as nat
 import data/option as option
 import data/string as string
 
+import text/markdown/address (Address, is-web-mark, web-address)
+import text/markdown/address as address
 import text/markdown/code-span (Ticks, all-ticks, code-text, ticks-at)
 import text/markdown/emphasis (
   Decoded, Escaped, Marks, Node, Plain, Run, Token, inlines, max-height
 )
+import text/markdown/options (Options)
 import text/markdown/reference (References)
 import text/markdown/reference as reference
 import text/markdown/scan (
@@ -20,20 +23,22 @@ import text/markdown/scan (
   skip-spaces, starts-with, title, unescaped
 )
 import text/markdown/source (Content, after-ending, byte, later, slice, span-in)
-import text/markdown/tree (Break, Image, Inline, InlineCode, InlineHtml, Link, Text)
+import text/markdown/tree (
+  Break, FootnoteReference, Image, Inline, InlineCode, InlineHtml, Link, Text
+)
 
 export read
 
 -- | The inlines of a text, and what's left of `budget`. Links can take that many bytes from
 -- definitions. Without a limit, many links to one long definition would make a small document
 -- into a very large one.
-read: Content -> References -> (budget: Nat) -> (List Inline, Nat)
-read content references budget =
+read: Options -> References -> Content -> (budget: Nat) -> (List Inline, Nat)
+read options references content budget =
   let
     start = State
       { tokens = [], size = 0, brackets = [], unlinked = 0, full = 0, ticks = None, missing = [], budget }
-    last = through content references content.end content.start start
-    (_, found) = inlines content (list/reverse last.tokens)
+    last = through options references content content.end content.start start
+    (_, found) = inlines options.autolinks content (list/reverse last.tokens)
   in (found, last.budget)
 
 -- | What has been read of a text. `tokens` and `brackets` have the last one first.
@@ -57,49 +62,54 @@ data State =
 -- the brackets around it. `nested` is for one with another bracket in it.
 data Bracket = { image: Bool, start: Nat, size: Nat, depth: Nat, nested: Bool }
 
-through: Content -> References -> (end: Nat) -> (at: Nat) -> State -> State
-through content references end at state =
+through: Options -> References -> Content -> (end: Nat) -> (at: Nat) -> State -> State
+through options references content end at state =
   if at < end then
-    let next = skip-text content.source.bytes end at
-    in if at < next then through content references end next (with-token (Plain at next) state)
-       else case special content references at state of
+    let next = skip-text options content.source.bytes end at
+    in if at < next then through options references content end next (with-token (Plain at next) state)
+       else case special references content at state of
          (after, changed) ->
            let next = later (at + 1) after
-           in through content references end next changed
+           in through options references content end next changed
   else state
 
 -- | Skip text that can't be anything else.
-skip-text: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-text bytes end at =
+skip-text: Options -> Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-text options bytes end at =
   if at < end then case byte bytes at of
     10 -> at
     13 -> at
     38 -> at
     42 -> at
+    46 -> if options.autolinks && is-web-mark bytes at then at else skip-text options bytes end (at + 1)
+    58 -> if options.autolinks && is-web-mark bytes at then at else skip-text options bytes end (at + 1)
     60 -> at
     91 -> at
     92 -> at
     93 -> at
     95 -> at
     96 -> at
-    _ -> skip-text bytes end (at + 1)
+    126 -> if options.strikethrough then at else skip-text options bytes end (at + 1)
+    _ -> skip-text options bytes end (at + 1)
   else at
 
 with-token: Token -> State -> State
 with-token token state = State { ..state, tokens = token : state.tokens, size = state.size + 1 }
 
 -- | Read a character that can start something, and return the place after what it does start.
-special: Content -> References -> (at: Nat) -> State -> (Nat, State)
-special content references at state = case byte content.source.bytes at of
+special: References -> Content -> (at: Nat) -> State -> (Nat, State)
+special references content at state = case byte content.source.bytes at of
   10 -> line-ending content at state
   13 -> line-ending content at state
   38 -> case entity content.source.bytes content.end at of
     Some (next, text) -> (next, with-token (Decoded at next text) state)
     None -> as-text at (at + 1) state
+  46 -> web content at state
+  58 -> web content at state
   60 -> angle content at state
   91 -> open-bracket content at state
   92 -> backslash content at state
-  93 -> close-bracket content references at state
+  93 -> close-bracket references content at state
   96 -> backticks content at state
   _ -> marks content at state
 
@@ -171,8 +181,27 @@ marks content at state =
     right = not space-before && (not punctuation-before || space-after || punctuation-after)
     opens = left && (mark /= 95 || not right || punctuation-before)
     closes = right && (mark /= 95 || not left || punctuation-after)
-  in if opens || closes then (next, with-token (Marks (Run { mark, start = at, count, size = count, opens, closes })) state)
+  in if (opens || closes) && (mark /= 126 || count <= 2) then (next, with-token (Marks (Run { mark, start = at, count, size = count, opens, closes })) state)
      else as-text at next state
+
+-- | A web address, from the mark in it that isn't a letter. The text of a link can't have one,
+-- so in brackets it has to wait until it's clear that they aren't a link.
+web: Content -> (at: Nat) -> State -> (Nat, State)
+web content at state = case state.tokens of
+  Plain from until : rest | until == at && list/is-empty state.brackets ->
+    let
+      bytes = content.source.bytes
+      before = if content.start < from then byte bytes (nat/saturating-sub from 1) else 10
+    in case web-address bytes before from content.end at of
+      Some found ->
+        let
+          text = slice content.source found.start found.end
+          link = Node 1 (address/link (span-in content found.start found.end) found.prefix text)
+          cut = if from < found.start then State { ..state, tokens = Plain from found.start : rest }
+            else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
+        in (found.end, with-token link cut)
+      None -> as-text at (at + 1) state
+  _ -> as-text at (at + 1) state
 
 -- | An address or HTML in angle brackets.
 angle: Content -> (at: Nat) -> State -> (Nat, State)
@@ -302,19 +331,19 @@ with-bracket image start next state =
   in (next, with-token (Plain start next) (State { ..state, brackets = bracket : around }))
 
 -- | A closing bracket makes a link or an image of what's after the last opening one, if there's
--- a target for it.
-close-bracket: Content -> References -> (at: Nat) -> State -> (Nat, State)
-close-bracket content references at state = case state.brackets of
+-- a target for it. Otherwise it can be a reference to a footnote.
+close-bracket: References -> Content -> (at: Nat) -> State -> (Nat, State)
+close-bracket references content at state = case state.brackets of
   [] -> as-text at (at + 1) state
   bracket : brackets ->
     let closed = State { ..state, brackets, unlinked = if state.unlinked < bracket.depth then state.unlinked else bracket.depth }
     in if (bracket.depth < state.unlinked && not bracket.image) || bracket.size < state.full then as-text at (at + 1) closed
-       else case link-target content references bracket at state.budget of
-         None -> as-text at (at + 1) closed
+       else case link-target references content bracket at state.budget of
+         None -> footnote references content bracket at closed
          Some found ->
            let
              (inside, before) = taken (nat/saturating-sub state.size (bracket.size + 1)) state.tokens []
-             (height, children) = inlines content inside
+             (height, children) = inlines False content inside
              span = span-in content bracket.start found.next
              make = if bracket.image then Image else Link
              done = State { ..closed, tokens = list/drop 1 before, size = bracket.size, budget = found.budget }
@@ -325,6 +354,21 @@ close-bracket content references at state = case state.brackets of
                     (if bracket.image then done else State { ..done, unlinked = bracket.depth })
                 )
 
+-- | A reference to a footnote, as in `[^label]`, if there's one with that label.
+footnote: References -> Content -> Bracket -> (at: Nat) -> State -> (Nat, State)
+footnote references content bracket at state =
+  let
+    start = if bracket.image then bracket.start + 1 else bracket.start
+    found = if byte content.source.bytes (start + 1) == 94 then reference/find-note content.source (start + 2) at references else None
+  in case found of
+    None -> as-text at (at + 1) state
+    Some note ->
+      let
+        (_, before) = taken (nat/saturating-sub state.size (bracket.size + 1)) state.tokens []
+        node = Node 0 (FootnoteReference (span-in content start (at + 1)) note.label)
+        cleared = State { ..state, tokens = list/drop 1 before, size = bracket.size }
+      in (at + 1, with-token node (if bracket.image then with-token (Plain bracket.start start) cleared else cleared))
+
 -- | Take the last tokens, and put them in order.
 taken: (count: Nat) -> List Token -> List Token -> (List Token, List Token)
 taken count tokens after = case tokens of
@@ -334,10 +378,10 @@ taken count tokens after = case tokens of
 -- | What a link goes to, and the place after it.
 data Target = { next: Nat, url: String, title: Option String, budget: Nat }
 
-link-target: Content -> References -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
-link-target content references bracket at budget = case written-target content (at + 1) budget of
+link-target: References -> Content -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
+link-target references content bracket at budget = case written-target content (at + 1) budget of
   Some found -> Some found
-  None -> defined-target content references bracket (at + 1) budget
+  None -> defined-target references content bracket (at + 1) budget
 
 -- | A target in parentheses, such as `(url "title")`.
 written-target: Content -> (at: Nat) -> (budget: Nat) -> Option Target
@@ -364,8 +408,8 @@ written-target content at budget =
 
 -- | A target that has a definition. The label comes after the bracket, as in `[text][label]`,
 -- or it's the text in the bracket, which can have `[]` after it.
-defined-target: Content -> References -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
-defined-target content references bracket at budget =
+defined-target: References -> Content -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
+defined-target references content bracket at budget =
   let
     source = content.source
     bytes = source.bytes

@@ -4,16 +4,22 @@ version = "0.1.0"
 
 modules = [
   { name = "text/markdown", path = "src/text/markdown.cinch" },
+  { name = "text/markdown/address", path = "src/text/markdown/address.cinch", exposed = false },
   { name = "text/markdown/block", path = "src/text/markdown/block.cinch", exposed = false },
   { name = "text/markdown/code-span", path = "src/text/markdown/code-span.cinch", exposed = false },
   { name = "text/markdown/draft", path = "src/text/markdown/draft.cinch", exposed = false },
   { name = "text/markdown/emphasis", path = "src/text/markdown/emphasis.cinch", exposed = false },
+  { name = "text/markdown/escape", path = "src/text/markdown/escape.cinch", exposed = false },
   { name = "text/markdown/fold", path = "src/text/markdown/fold.cinch", exposed = false },
+  { name = "text/markdown/front-matter", path = "src/text/markdown/front-matter.cinch", exposed = false },
   { name = "text/markdown/html", path = "src/text/markdown/html.cinch", exposed = false },
   { name = "text/markdown/html-block", path = "src/text/markdown/html-block.cinch", exposed = false },
   { name = "text/markdown/inline", path = "src/text/markdown/inline.cinch", exposed = false },
+  { name = "text/markdown/options", path = "src/text/markdown/options.cinch", exposed = false },
+  { name = "text/markdown/output", path = "src/text/markdown/output.cinch", exposed = false },
   { name = "text/markdown/reference", path = "src/text/markdown/reference.cinch", exposed = false },
   { name = "text/markdown/scan", path = "src/text/markdown/scan.cinch", exposed = false },
   { name = "text/markdown/source", path = "src/text/markdown/source.cinch", exposed = false },
+  { name = "text/markdown/table", path = "src/text/markdown/table.cinch", exposed = false },
   { name = "text/markdown/tree", path = "src/text/markdown/tree.cinch", exposed = false },
 ]

@@ -1,4 +1,4 @@
--- | The definitions that links refer to by a label.
+-- | The definitions that links and footnotes refer to by a label.
 
 #![deny(undeclared-diverges)]
 
@@ -11,15 +11,16 @@ import data/string as string
 
 import text/markdown/fold (push-folded)
 import text/markdown/scan (
-  destination, is-gap, is-space, label, skip-gaps, skip-spaces, title, unescaped
+  Found, destination, is-gap, is-space, label, skip-gaps, skip-spaces, title, unescaped
 )
 import text/markdown/source (Source, byte, slice)
 
-export Reference (..), References, none, add, find
-export Definition (..), definition
+export Reference (..), References, none, add, find, add-note, find-note
+export Definition (..), definition, note
 
--- | What a label stands for. `name` is what `name-of` gives for the label.
-data Reference = { name: String, url: String, title: Option String }
+-- | What a label stands for. `name` is what `name-of` gives for the label. A footnote has no
+-- `url`.
+data Reference = { name: String, label: String, url: String, title: Option String }
 
 instance Ord_Reference: Ord Reference
   (<) a b = a.name < b.name
@@ -27,28 +28,43 @@ instance Ord_Reference: Ord Reference
   (>) a b = a.name > b.name
   (>=) a b = a.name >= b.name
 
--- | A balanced tree. The names come from the document, which could have a great many that
--- collide in a hash map.
-type References = Set Reference
+-- | They're in balanced trees. The names come from the document, which could have a great many
+-- that collide in a hash map.
+data References = { links: Set Reference, notes: Set Reference }
 
 none: References
-none = set/empty
+none = References { links = set/empty, notes = set/empty }
 
 -- | Add what a label stands for, unless it has been defined before.
 add: Definition -> References -> References
 add found references =
-  let name = name-of found.label
-  in case named-in name references of
-    Some _ -> references
-    None -> set/insert (Reference { name, url = found.url, title = found.title }) references
+  let reference = Reference { name = name-of found.label, label = found.label, url = found.url, title = found.title }
+  in References { ..references, links = with-first reference references.links }
 
--- | What a label in a text stands for.
+add-note: (label: String) -> References -> References
+add-note label references =
+  let reference = Reference { name = name-of label, label, url = "", title = None }
+  in References { ..references, notes = with-first reference references.notes }
+
+with-first: Reference -> Set Reference -> Set Reference
+with-first reference known = case named-in reference.name known of
+  Some _ -> known
+  None -> set/insert reference known
+
+-- | What the label of a link in a text stands for.
 find: Source -> (start: Nat) -> (end: Nat) -> References -> Option Reference
-find source start end references =
-  if set/is-empty references then None else named-in (name-of (slice source start end)) references
+find source start end references = find-in references.links source start end
 
-named-in: String -> References -> Option Reference
-named-in name references = case references of
+-- | What the label of a footnote in a text stands for.
+find-note: Source -> (start: Nat) -> (end: Nat) -> References -> Option Reference
+find-note source start end references = find-in references.notes source start end
+
+find-in: Set Reference -> Source -> (start: Nat) -> (end: Nat) -> Option Reference
+find-in known source start end =
+  if set/is-empty known then None else named-in (name-of (slice source start end)) known
+
+named-in: String -> Set Reference -> Option Reference
+named-in name known = case known of
   Tip -> None
   Bin _ found before after ->
     if name < found.name then named-in name before
@@ -113,3 +129,16 @@ line-end bytes end at =
        10 -> Some (last + 1)
        13 -> Some (if byte bytes (last + 1) == 10 then last + 2 else last + 1)
        _ -> None
+
+-- | The label at the start of a footnote, as in `[^label]: text`, and the place after the colon.
+-- There's no white space in it.
+note: Source -> (end: Nat) -> (at: Nat) -> Option Found
+note source end at = do
+  let bytes = source.bytes
+  found <-? if byte bytes (at + 1) == 94 then label bytes end at else None
+  if found.start + 1 < found.end && byte bytes found.next == 58 && no-space bytes found.end found.start then
+    Some (Found { start = found.start + 1, end = found.end, next = found.next + 1 })
+    else None
+
+no-space: Bytes -> (end: Nat) -> (at: Nat) -> Bool
+no-space bytes end at = if at < end then not (is-space (byte bytes at)) && no-space bytes end (at + 1) else True

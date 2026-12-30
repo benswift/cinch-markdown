@@ -4,14 +4,17 @@
 #![deny(undeclared-diverges)]
 
 import data/list as list
+import data/machine
 
 import text/markdown/inline as inline
+import text/markdown/options (Options)
 import text/markdown/reference (References)
-import text/markdown/source (Content)
-import text/markdown/tree (Span)
+import text/markdown/scan (is-space, skip-spaces)
+import text/markdown/source (Content, byte, span-in)
+import text/markdown/tree (Align, Span)
 import text/markdown/tree as tree
 
-export Block (..), Item (..), span-of, finish
+export Block (..), Item (..), Row (..), span-of, finish
 
 data Block
   -- | A block without such text
@@ -21,8 +24,12 @@ data Block
   | BlockQuote: Span -> List Block -> Block
   -- | A bullet list has no start.
   | Items: Span -> (start: Option Nat) -> (tight: Bool) -> List Item -> Block
+  | Table: Span -> List Align -> (header: Row) -> List Row -> Block
+  | Footnote: Span -> (label: String) -> List Block -> Block
 
 data Item = { span: Span, children: List Block }
+
+data Row = { span: Span, cells: List Content }
 
 span-of: Block -> Span
 span-of block = case block of
@@ -31,43 +38,99 @@ span-of block = case block of
   Heading span _ _ -> span
   BlockQuote span _ -> span
   Items span _ _ _ -> span
+  Table span _ _ _ -> span
+  Footnote span _ _ -> span
 
 -- | Read the text of the blocks. `budget` is how many bytes links can take from definitions.
-finish: References -> (budget: Nat) -> List Block -> List tree/Block
-finish references budget blocks =
-  let (_, finished) = all-of references budget blocks []
+finish: Options -> References -> (budget: Nat) -> List Block -> List tree/Block
+finish options references budget blocks =
+  let (_, finished) = all-of options references budget blocks []
   in finished
 
-all-of: References -> (budget: Nat) -> List Block -> List tree/Block -> (Nat, List tree/Block)
-all-of references budget blocks done = case blocks of
+all-of: Options -> References -> (budget: Nat) -> List Block -> List tree/Block -> (Nat, List tree/Block)
+all-of options references budget blocks done = case blocks of
   [] -> (budget, list/reverse done)
   block : rest ->
-    let (left, finished) = one-of references budget block
-    in all-of references left rest (finished : done)
+    let (left, finished) = one-of options references budget block
+    in all-of options references left rest (finished : done)
 
-one-of: References -> (budget: Nat) -> Block -> (Nat, tree/Block)
-one-of references budget block = case block of
+one-of: Options -> References -> (budget: Nat) -> Block -> (Nat, tree/Block)
+one-of options references budget block = case block of
   Ready ready -> (budget, ready)
   Paragraph span content ->
-    let (children, left) = inline/read content references budget
+    let (children, left) = inline/read options references content budget
     in (left, tree/Paragraph span children)
   Heading span level content ->
-    let (children, left) = inline/read content references budget
+    let (children, left) = inline/read options references content budget
     in (left, tree/Heading span level children)
   BlockQuote span blocks ->
-    let (left, children) = all-of references budget blocks []
+    let (left, children) = all-of options references budget blocks []
     in (left, tree/BlockQuote span children)
   Items span start tight items ->
-    let (left, finished) = items-of references budget items []
+    let (left, finished) = items-of options references budget items []
     in case start of
       None -> (left, tree/BulletList span tight finished)
       Some number -> (left, tree/OrderedList span number tight finished)
+  Table span columns header rows ->
+    let
+      (after-header, first) = row-of options references budget header
+      (left, finished) = rows-of options references after-header rows []
+    in (left, tree/Table span columns first finished)
+  Footnote span label blocks ->
+    let (left, children) = all-of options references budget blocks []
+    in (left, tree/FootnoteDefinition span label children)
 
-items-of: References -> (budget: Nat) -> List Item -> List tree/Item -> (Nat, List tree/Item)
-items-of references budget items done = case items of
+items-of: Options -> References -> (budget: Nat) -> List Item -> List tree/Item -> (Nat, List tree/Item)
+items-of options references budget items done = case items of
   [] -> (budget, list/reverse done)
   item : rest ->
     let
-      (left, children) = all-of references budget item.children []
-      finished = tree/Item { span = item.span, children }
-    in items-of references left rest (finished : done)
+      (checked, (left, children)) = item-of options references budget item.children
+      finished = tree/Item { span = item.span, checked, children }
+    in items-of options references left rest (finished : done)
+
+-- | The blocks of an item, without the box that a task starts with.
+item-of: Options -> References -> (budget: Nat) -> List Block -> (Option Bool, (Nat, List tree/Block))
+item-of options references budget blocks = case blocks of
+  Paragraph span content : rest | options.task-lists -> case box content of
+    Some (checked, start) ->
+      let
+        (children, left) = inline/read options references (Content { ..content, start }) budget
+        after = Span { start = (span-in content start content.end).start, end = span.end }
+      in (Some checked, all-of options references left rest [tree/Paragraph after children])
+    None -> (None, all-of options references budget blocks [])
+  _ -> (None, all-of options references budget blocks [])
+
+-- | Whether the box at the start of a task has a cross, as in `[x] text`, and the place where
+-- the text starts.
+box: Content -> Option (Bool, Nat)
+box content =
+  let
+    bytes = content.source.bytes
+    mark = byte bytes (content.start + 1)
+    after = content.start + 3
+    start = skip-spaces bytes content.end after
+  in if byte bytes content.start == 91 && byte bytes (content.start + 2) == 93
+       && (is-space mark || mark == 120 || mark == 88) && after < start then Some (not (is-space mark), start)
+     else None
+
+rows-of: Options -> References -> (budget: Nat) -> List Row -> List tree/Row -> (Nat, List tree/Row)
+rows-of options references budget rows done = case rows of
+  [] -> (budget, list/reverse done)
+  row : rest ->
+    let (left, finished) = row-of options references budget row
+    in rows-of options references left rest (finished : done)
+
+row-of: Options -> References -> (budget: Nat) -> Row -> (Nat, tree/Row)
+row-of options references budget row =
+  let (left, cells) = cells-of options references budget row.cells []
+  in (left, tree/Row { span = row.span, cells })
+
+cells-of: Options -> References -> (budget: Nat) -> List Content -> List tree/Cell -> (Nat, List tree/Cell)
+cells-of options references budget cells done = case cells of
+  [] -> (budget, list/reverse done)
+  content : rest ->
+    let
+      (children, left) = inline/read options references content budget
+      finished = tree/Cell { span = span-in content content.start content.end, children }
+    in cells-of options references left rest (finished : done)

@@ -1,4 +1,4 @@
--- | Markdown, as CommonMark 0.31.2 defines it.
+-- | Markdown, as CommonMark 0.31.2 and GitHub define it.
 --
 -- `parse` makes a tree of a document, with the place of each node in the text. `render` makes
 -- HTML of the tree, and `to-html` does both.
@@ -10,22 +10,24 @@ import data/bytes as bytes
 import text/markdown/block (document)
 import text/markdown/draft (finish)
 import text/markdown/html
+import text/markdown/options
 import text/markdown/source as source
 import text/markdown/tree
 
 export module text/markdown/html
+export module text/markdown/options
 export module text/markdown/tree
 export parse, to-html
 
 -- | The blocks of a document.
-parse: String -> List Block
-parse text =
+parse: Options -> String -> List Block
+parse options text =
   let
     source = source/new text
-    (blocks, references) = document source
+    (blocks, references) = document options source
     size = bytes/len source.bytes
-  in finish references (if size < 100000 then 100000 else size) blocks
+  in finish options references (if size < 100000 then 100000 else size) blocks
 
 -- | The HTML of a document that anyone can have written. HTML in it shows as text.
-to-html: String -> String
-to-html text = render (usual Untrusted) (parse text)
+to-html: Options -> String -> String
+to-html options text = render (usual Untrusted) (parse options text)

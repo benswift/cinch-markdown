@@ -32,6 +32,8 @@ DATA = ROOT / ".work/data"
 PASSING = ROOT / "tests/passing.txt"
 FENCE = "`" * 32
 GITHUB = ["table", "strikethrough", "autolink", "tagfilter", "tasklist", "footnotes"]
+# What cmark-gfm's tests have for HTML that doesn't matter
+ANYTHING = "<IGNORE>\n"
 # The limit for one pathological document
 SECONDS = 5
 # cmark's documents that nest deeper than text/markdown does. They only have to finish.
@@ -83,8 +85,6 @@ def examples(name: str, extensions: list[str]) -> Suite:
         if part is None:
             if line.startswith(f"{FENCE} example"):
                 needs = line.removeprefix(f"{FENCE} example").split()
-                # cmark-gfm skips its spec's two examples of task lists
-                needs = ["tasklist" if one == "disabled" else one for one in needs]
                 texts, part, start = {"markdown": [], "html": []}, "markdown", number
             elif heading := re.match(r"#+ (.*)", line):
                 section = heading[1]
@@ -93,6 +93,15 @@ def examples(name: str, extensions: list[str]) -> Suite:
                 "".join(f"{one}\n" for one in texts[key]).replace("→", "\t")
                 for key in ("markdown", "html")
             )
+            if "disabled" in needs:
+                # cmark-gfm skips the two examples of task lists in its spec, because it writes
+                # a checkbox as its own tests have it, with the attributes in another order.
+                needs = ["tasklist"]
+                html = re.sub(
+                    r'<input( checked="")? disabled="" type="checkbox">',
+                    r'<input type="checkbox"\1 disabled="" />',
+                    html,
+                )
             found.append(
                 Example(
                     len(found) + 1,
@@ -181,6 +190,10 @@ def results(program: Path, suite: Suite) -> dict[int, str]:
     }
 
 
+def passes(example: Example, html: str) -> bool:
+    return html == example.html or (example.html == ANYTHING and html.startswith("<"))
+
+
 def listed() -> dict[str, set[str]]:
     lines = PASSING.read_text().splitlines() if PASSING.exists() else []
     pairs = (line.split(": ", 1) for line in lines if ": " in line)
@@ -243,7 +256,7 @@ def main() -> int:
         found = {c: results(program, suite) for c, program in programs.items()}
         counted = [e for e in suite.examples if e.number not in suite.superseded]
         for compiler, htmls in found.items():
-            passed = {str(e.number) for e in counted if htmls[e.number] == e.html}
+            passed = {str(e.number) for e in counted if passes(e, htmls[e.number])}
             left = f", {len(suite.superseded)} superseded" if suite.superseded else ""
             print(f"{compiler:7}{suite.name:20}{len(passed):4} of {len(counted)}{left}")
             passing[suite.name] = passing.get(suite.name, passed) & passed

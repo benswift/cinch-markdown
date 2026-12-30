@@ -2,15 +2,16 @@
 
 #![deny(undeclared-diverges)]
 
-import data/char as char
 import data/list as list
-import data/machine
-import data/nat as nat
-import data/string (Builder, sb-finish, sb-new, sb-push-line, sb-push-str)
+import data/set as set
+import data/string (sb-finish, sb-new, sb-push-strs)
 import data/string as string
 import text/show
 
-import text/markdown/scan (is-space, is-word, letter)
+import text/markdown/escape (address, escape, filtered, is-safe)
+import text/markdown/output (Note, Output, back-links, push, push-all, push-line, refer)
+import text/markdown/output as output
+import text/markdown/scan (is-space, letter)
 import text/markdown/tree
 
 export Renderer (..), Trust (..), Shown (..), usual, render, language
@@ -23,10 +24,14 @@ data Trust
   -- | HTML shows as text. Links go to `http`, `https`, `mailto` or a relative address, and
   -- others show without the link.
   | Untrusted: Trust
+  -- | HTML stays as it is, but for tags such as `<script>` and `<iframe>`, which show as text.
+  -- GitHub does this before it cleans the HTML in other ways. By itself, it's not enough to
+  -- make a document safe.
+  | Filtered: Trust
   | Trusted: Trust
 
 data Shown
-  -- | What the CommonMark spec has for the node
+  -- | What the specs have for the node
   | Usual: Shown
   -- | This HTML, whatever is in the node
   | Instead: String -> Shown
@@ -37,62 +42,110 @@ data Shown
 usual: Trust -> Renderer
 usual trust = Renderer { trust, block = \_ -> Usual, inline = \_ -> Usual }
 
--- | The HTML of blocks.
+-- | The HTML of blocks. Footnotes come after the rest, in the order in which it refers to them.
 render: Renderer -> List Block -> String
-render how blocks = sb-finish (flow how False True blocks (sb-new ()))
+render how blocks = case flow how False True "" blocks (output/new blocks) of
+  Output { html, notes, count, waiting } -> case waiting of
+    [] -> sb-finish html
+    _ ->
+      let
+        rounds = set/fold (\_ count -> count + 1) 0 notes
+        (after, contents) = footnotes how rounds (Output { html = sb-new (), notes, count, waiting }) []
+        start = sb-push-strs html ["<section class=\"footnotes\" data-footnotes>\n<ol>\n"]
+        written = in-order how (list/reverse contents) (Output { ..after, html = start })
+      in case push written "</ol>\n</section>\n" of
+        Output { html = all, notes = _, count = _, waiting = _ } -> sb-finish all
 
 -- | Blocks after each other. In a tight list, a paragraph is only its text. `fresh` means that
--- the output is at the start of a line.
-flow: Renderer -> (tight: Bool) -> (fresh: Bool) -> List Block -> Builder %1 -> Builder
-flow how tight fresh blocks out = case blocks of
+-- the output is at the start of a line, and `lead` goes before the text of the first block.
+flow: Renderer -> (tight: Bool) -> (fresh: Bool) -> (lead: String) -> List Block -> Output %1 -> Output
+flow how tight fresh lead blocks out = case blocks of
   [] -> out
-  block : rest -> case how.block block of
-    Usual -> case block of
-      Paragraph _ children | tight -> flow how tight False rest (inlines how children out)
-      Definition _ _ _ _ -> flow how tight fresh rest out
-      _ -> flow how tight True rest (one how block (on-new-line fresh out))
-    Instead "" -> flow how tight fresh rest out
-    Instead html -> flow how tight True rest (sb-push-line (on-new-line fresh out) html)
-    Around before after ->
-      flow how tight True rest (sb-push-line (one how block (push (on-new-line fresh out) before)) after)
+  block : rest -> case block of
+    FootnoteDefinition _ _ _ -> flow how tight fresh lead rest out
+    _ -> case how.block block of
+      Usual -> case block of
+        Paragraph _ children | tight -> flow how tight False "" rest (inlines how children (push out lead))
+        Definition _ _ _ _ -> flow how tight fresh lead rest out
+        FrontMatter _ _ _ -> flow how tight fresh lead rest out
+        _ -> flow how tight True "" rest (one how lead block (on-new-line fresh out))
+      Instead "" -> flow how tight fresh lead rest out
+      Instead html -> flow how tight True "" rest (push-line (push (on-new-line fresh out) lead) html)
+      Around before after ->
+        flow how tight True "" rest (push-line (one how lead block (push (on-new-line fresh out) before)) after)
 
-on-new-line: (fresh: Bool) -> Builder %1 -> Builder
+on-new-line: (fresh: Bool) -> Output %1 -> Output
 on-new-line fresh out = if fresh then out else push out "\n"
 
-one: Renderer -> Block -> Builder %1 -> Builder
-one how block out = case block of
-  Paragraph _ children -> push (inlines how children (push out "<p>")) "</p>\n"
+one: Renderer -> (lead: String) -> Block -> Output %1 -> Output
+one how lead block out = case block of
+  Paragraph _ children -> push (inlines how children (push-all out ["<p>", lead])) "</p>\n"
   Heading _ level children ->
     let name = show level
-    in push (inlines how children (push out (string/concat-all ["<h", name, ">"]))) (string/concat-all ["</h", name, ">\n"])
+    in push-all (inlines how children (push-all out ["<h", name, ">"])) ["</h", name, ">\n"]
   ThematicBreak _ -> push out "<hr />\n"
-  BlockQuote _ children -> push (flow how False True children (push out "<blockquote>\n")) "</blockquote>\n"
+  BlockQuote _ children -> push (flow how False True "" children (push out "<blockquote>\n")) "</blockquote>\n"
   BulletList _ tight items -> push (list-items how tight items (push out "<ul>\n")) "</ul>\n"
   OrderedList _ start tight items ->
-    let tag = if start == 1 then "<ol>\n" else string/concat-all ["<ol start=\"", show start, "\">\n"]
-    in push (list-items how tight items (push out tag)) "</ol>\n"
+    let tag = if start == 1 then ["<ol>\n"] else ["<ol start=\"", show start, "\">\n"]
+    in push (list-items how tight items (push-all out tag)) "</ol>\n"
   Code _ info value ->
     let
       tag = case language info of
-        "" -> "<pre><code>"
-        name | string/has-prefix "language-" name -> string/concat-all ["<pre><code class=\"", escape name, "\">"]
-        name -> string/concat-all ["<pre><code class=\"language-", escape name, "\">"]
-    in push (push (push out tag) (escape value)) "</code></pre>\n"
+        "" -> ["<pre><code>"]
+        name | string/has-prefix "language-" name -> ["<pre><code class=\"", escape name, "\">"]
+        name -> ["<pre><code class=\"language-", escape name, "\">"]
+    in push (push (push-all out tag) (escape value)) "</code></pre>\n"
   Html _ value -> case how.trust of
+    Untrusted -> push-all out ["<p>", escape value, "</p>\n"]
+    Filtered -> push out (filtered value)
     Trusted -> push out value
-    Untrusted -> push out (string/concat-all ["<p>", escape value, "</p>\n"])
+  Table _ columns (Row { span = _, cells }) others ->
+    let head = push (row how "th" columns cells (push out "<table>\n<thead>\n")) "</thead>\n"
+    in push (if list/is-empty others then head else push (rows how columns others (push head "<tbody>\n")) "</tbody>\n") "</table>\n"
+  -- These show nothing where they are.
   Definition _ _ _ _ -> out
+  FootnoteDefinition _ _ _ -> out
+  FrontMatter _ _ _ -> out
 
-push: Builder %1 -> String -> Builder
-push out text = sb-push-str out text
-
-list-items: Renderer -> (tight: Bool) -> List Item -> Builder %1 -> Builder
+list-items: Renderer -> (tight: Bool) -> List Item -> Output %1 -> Output
 list-items how tight items out = case items of
   [] -> out
-  Item { span = _, children } : rest ->
-    list-items how tight rest (push (flow how tight False children (push out "<li>")) "</li>\n")
+  Item { span = _, checked, children } : rest ->
+    list-items how tight rest (push (flow how tight False (box checked) children (push out "<li>")) "</li>\n")
 
-inlines: Renderer -> List Inline -> Builder %1 -> Builder
+box: (checked: Option Bool) -> String
+box checked = case checked of
+  None -> ""
+  Some True -> "<input type=\"checkbox\" checked=\"\" disabled=\"\" /> "
+  Some False -> "<input type=\"checkbox\" disabled=\"\" /> "
+
+rows: Renderer -> List Align -> List Row -> Output %1 -> Output
+rows how columns others out = case others of
+  [] -> out
+  Row { span = _, cells } : rest -> rows how columns rest (row how "td" columns cells out)
+
+row: Renderer -> (tag: String) -> List Align -> List Cell -> Output %1 -> Output
+row how tag columns cells out = push (in-columns how tag columns cells (push out "<tr>\n")) "</tr>\n"
+
+in-columns: Renderer -> (tag: String) -> List Align -> List Cell -> Output %1 -> Output
+in-columns how tag columns cells out = case cells of
+  [] -> out
+  Cell { span = _, children } : rest ->
+    let (align, others) = case columns of
+          first : after -> (alignment first, after)
+          [] -> ("", [])
+    in in-columns how tag others rest
+         (push-all (inlines how children (push-all out ["<", tag, align, ">"])) ["</", tag, ">\n"])
+
+alignment: Align -> String
+alignment align = case align of
+  Unset -> ""
+  Left -> " align=\"left\""
+  Center -> " align=\"center\""
+  Right -> " align=\"right\""
+
+inlines: Renderer -> List Inline -> Output %1 -> Output
 inlines how children out = case children of
   [] -> out
   child : rest -> case how.inline child of
@@ -100,31 +153,38 @@ inlines how children out = case children of
     Instead html -> inlines how rest (push out html)
     Around before after -> inlines how rest (push (inline how child (push out before)) after)
 
-inline: Renderer -> Inline -> Builder %1 -> Builder
+inline: Renderer -> Inline -> Output %1 -> Output
 inline how child out = case child of
   Text _ value -> push out (escape value)
   Emphasis _ children -> push (inlines how children (push out "<em>")) "</em>"
   Strong _ children -> push (inlines how children (push out "<strong>")) "</strong>"
-  InlineCode _ value -> push out (string/concat-all ["<code>", escape value, "</code>"])
+  Delete _ children -> push (inlines how children (push out "<del>")) "</del>"
+  InlineCode _ value -> push-all out ["<code>", escape value, "</code>"]
   Break _ -> push out "<br />\n"
   Link _ url title children ->
     if can-show how.trust url then
-      let tag = string/concat-all ["<a href=\"", address url, "\"", title-attribute title, ">"]
-      in push (inlines how children (push out tag)) "</a>"
+      push (inlines how children (push-all out ["<a href=\"", address url, "\"", title-attribute title, ">"])) "</a>"
     else inlines how children out
   Image _ url title children ->
-    let
-      text = escape (plain-text children)
-      tag = string/concat-all ["<img src=\"", address url, "\" alt=\"", text, "\"", title-attribute title, " />"]
-    in push out (if can-show how.trust url then tag else text)
+    let text = escape (plain-text children)
+    in if can-show how.trust url then
+         push-all out ["<img src=\"", address url, "\" alt=\"", text, "\"", title-attribute title, " />"]
+       else push out text
   InlineHtml _ value -> case how.trust of
-    Trusted -> push out value
     Untrusted -> push out (escape value)
+    Filtered -> push out (filtered value)
+    Trusted -> push out value
+  FootnoteReference _ label -> refer label out
 
 title-attribute: Option String -> String
 title-attribute title = case title of
   Some text -> string/concat-all [" title=\"", escape text, "\""]
   None -> ""
+
+can-show: Trust -> (url: String) -> Bool
+can-show trust url = case trust of
+  Untrusted -> is-safe url
+  _ -> True
 
 -- | The first word after the fence of a code block, which is often the name of a language.
 language: (info: String) -> String
@@ -134,64 +194,59 @@ word-end: String -> (size: Nat) -> (at: Nat) -> Nat
 word-end text size at =
   if at < size then (if is-space (letter text at) then at else word-end text size (at + 1)) else at
 
--- | A text with the characters escaped that mean something in HTML.
-escape: String -> String
-escape text = replaced escaped-byte text
+-- | The HTML in a footnote, without the end of the last paragraph if it's `open` for the links
+-- back to the text.
+data Content = { note: Note, shown: Shown, html: String, open: Bool }
 
-escaped-byte: U8 -> String
-escaped-byte b = case b of
-  34 -> "&quot;"
-  38 -> "&amp;"
-  60 -> "&lt;"
-  62 -> "&gt;"
-  _ -> ""
+-- | The contents of the footnotes that are waiting, last one first. They can refer to others,
+-- which come after them.
+footnotes: Renderer -> (rounds: Nat) -> Output %1 -> List Content -> (Output, List Content)
+footnotes how rounds out done = case out of
+  Output { html, notes, count, waiting } ->
+    if 0 < rounds && not (list/is-empty waiting) then
+      let (after, contents) = in-turn how (list/reverse waiting) (Output { html, notes, count, waiting = [] }) done
+      in footnotes how (rounds - 1) after contents
+    else (Output { html, notes, count, waiting }, done)
 
--- | An address for an attribute. Characters that a URL can't have are percent-encoded.
-address: String -> String
-address url = replaced address-byte url
+in-turn: Renderer -> List Note -> Output %1 -> List Content -> (Output, List Content)
+in-turn how waiting out done = case waiting of
+  [] -> (out, done)
+  note : rest -> case out of
+    Output { html, notes, count, waiting = later } ->
+      let
+        shown = how.block note.block
+        children = case (shown, note.block) of
+          (Instead _, _) -> []
+          (_, FootnoteDefinition _ _ blocks) -> blocks
+          _ -> []
+      in case content how children (Output { html = sb-new (), notes, count, waiting = later }) of
+        (open, Output { html = written, notes = known, count = numbered, waiting = more }) ->
+          let finished = Content { note, shown, html = sb-finish written, open }
+          in in-turn how rest (Output { html, notes = known, count = numbered, waiting = more }) (finished : done)
 
-address-byte: U8 -> String
-address-byte b =
-  if is-word b then ""
-  else if b == 38 then "&amp;"
-  else if list/elem b [33, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 58, 59, 61, 63, 64, 95, 126] then ""
-  else
-    let
-      digits = "0123456789ABCDEF"
-      code = u32-to-nat (u8-to-u32 b)
-    in string/concat-all ["%", string/slice-bytes digits (code / 16) (code / 16 + 1), string/slice-bytes digits (code % 16) (code % 16 + 1)]
+content: Renderer -> List Block -> Output %1 -> (Bool, Output)
+content how blocks out = case blocks of
+  [] -> (False, out)
+  block : rest -> case (rest, block) of
+    ([], Paragraph _ children) | is-usual (how.block block) -> (True, inlines how children (push out "<p>"))
+    _ -> content how rest (flow how False True "" [block] out)
 
--- | A text with something else in place of each byte that `other` has a text for.
-replaced: (U8 -> String) -> String -> String
-replaced other text = case parts other text (string/byte-length text) 0 0 [] of
-  [] -> text
-  found -> string/concat-all (list/reverse found)
+is-usual: Shown -> Bool
+is-usual shown = case shown of
+  Usual -> True
+  _ -> False
 
-parts: (U8 -> String) -> String -> (size: Nat) -> (start: Nat) -> (at: Nat) -> List String -> List String
-parts other text size start at done =
-  if at < size then case other (letter text at) of
-    "" -> parts other text size start (at + 1) done
-    new -> parts other text size (at + 1) (at + 1) (new : string/slice-bytes text start at : done)
-  else if list/is-empty done then [] else string/slice-bytes text start size : done
+in-order: Renderer -> List Content -> Output %1 -> Output
+in-order how contents out = case contents of
+  [] -> out
+  one-of : rest -> in-order how rest (case one-of.shown of
+    Usual -> footnote one-of out
+    Instead html -> push-line out html
+    Around before after -> push-line (footnote one-of (push out before)) after)
 
-can-show: Trust -> (url: String) -> Bool
-can-show trust url = case trust of
-  Trusted -> True
-  Untrusted -> case scheme-end url (string/byte-length url) 0 of
-    None -> True
-    Some end -> list/elem (lowered (string/slice-bytes url 0 end)) ["http", "https", "mailto"]
-
--- | Where the colon after a scheme is. A relative address has none before its first `/`, `?`
--- or `#`.
-scheme-end: String -> (size: Nat) -> (at: Nat) -> Option Nat
-scheme-end url size at =
-  if at < size then case letter url at of
-    58 -> Some at
-    47 -> None
-    63 -> None
-    35 -> None
-    _ -> scheme-end url size (at + 1)
-  else None
-
-lowered: String -> String
-lowered text = string/pack (list/map char/to-lower-ascii (string/unpack text))
+footnote: Content -> Output %1 -> Output
+footnote found out =
+  let
+    label = found.note.label
+    start = push-all out ["<li id=\"fn-", address label, "\">\n", found.html, if found.open then " " else ""]
+  in push (back-links label start) (if found.open then "</p>\n</li>\n" else "\n</li>\n")

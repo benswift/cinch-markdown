@@ -1,0 +1,50 @@
+-- | Front matter, which is data about a document in the lines before its text.
+
+#![deny(undeclared-diverges)]
+
+import data/bytes as bytes
+
+import text/markdown/scan (skip-gaps, skip-run)
+import text/markdown/source (Source, after-ending, byte, line-limit, slice)
+import text/markdown/tree (Block, Format, FrontMatter, Span, Toml, Yaml)
+
+export front-matter
+
+-- | The front matter at the start of a document, and the place after it. The first line has only
+-- `---` or `+++`, and a later one has the same.
+front-matter: Source -> (at: Nat) -> Option (Block, Nat)
+front-matter text at = case byte text.bytes at of
+  45 -> between text Yaml at
+  43 -> between text Toml at
+  _ -> None
+
+between: Source -> Format -> (at: Nat) -> Option (Block, Nat)
+between text format at =
+  let
+    bytes = text.bytes
+    size = bytes/len bytes
+    limit = line-limit bytes size at
+    start = after-ending bytes limit
+  in do
+    end <-? if is-fence bytes (byte bytes at) limit at then closing bytes (byte bytes at) size start else None
+    Some
+      (FrontMatter (Span { start = at, end = end + 3 }) format (slice text start end)
+      , after-ending bytes (line-limit bytes size end)
+      )
+
+is-fence: Bytes -> (mark: U8) -> (limit: Nat) -> (at: Nat) -> Bool
+is-fence bytes mark limit at =
+  let after = skip-run bytes mark limit at
+  in after == at + 3 && limit <= skip-gaps bytes limit after
+
+-- | The start of the next line that has the same marks.
+closing: Bytes -> (mark: U8) -> (size: Nat) -> (at: Nat) -> Option Nat
+closing bytes mark size at =
+  if at < size then
+    let
+      limit = line-limit bytes size at
+      next = after-ending bytes limit
+    in if is-fence bytes mark limit at then Some at
+       else if at < next then closing bytes mark size next
+       else None
+  else None

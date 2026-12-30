@@ -1,0 +1,39 @@
+-- | What a document can have in addition to CommonMark.
+
+export Options (..), common-mark, github
+
+data Options =
+  { tables: Bool
+  -- | `~text~` and `~~text~~`
+  , strikethrough: Bool
+  -- | Web and email addresses in the text are links.
+  , autolinks: Bool
+  -- | List items that start with `[ ]` or `[x]`
+  , task-lists: Bool
+  -- | `[^label]`, and `[^label]: text` for what it refers to
+  , footnotes: Bool
+  -- | YAML between two lines of `---`, or TOML between two lines of `+++`, before anything else
+  , front-matter: Bool
+  }
+
+-- | CommonMark 0.31.2 without any additions.
+common-mark: Options
+common-mark = Options
+  { tables = False
+  , strikethrough = False
+  , autolinks = False
+  , task-lists = False
+  , footnotes = False
+  , front-matter = False
+  }
+
+-- | GitHub's extensions, and its footnotes. `Filtered` HTML is the one that isn't here.
+github: Options
+github = Options
+  { tables = True
+  , strikethrough = True
+  , autolinks = True
+  , task-lists = True
+  , footnotes = True
+  , front-matter = False
+  }

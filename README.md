@@ -4,7 +4,9 @@ Markdown for the standard library of [Cinch](https://cinch.systems/), as the
 module `text/markdown`. It's written in Cinch. It parses a document into a
 tree with the place of each node in the text, and renders HTML from the tree.
 
-It parses all of CommonMark 0.31.2. GitHub's extensions aren't there yet.
+It parses all of CommonMark 0.31.2 and GitHub's extensions to it: tables,
+strikethrough, task lists, bare addresses and footnotes. It can also split off
+front matter.
 
 It hasn't been proposed to Cinch yet. Until it's in the library, a program can
 name it in its `package.toml`, and imports `text/markdown` either way:
