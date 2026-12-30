@@ -1,0 +1,173 @@
+-- | `blog POSTS PAGES` makes a page of every post in the folder POSTS, and an index with the
+-- newest first. They go into the folder PAGES, which has to exist. Posts are as in Jekyll, so
+-- `2026-05-02-first-frost.md` starts with data in YAML:
+--
+--     ---
+--     title: The first frost
+--     tags: [garden, weather]
+--     ---
+--
+-- A post with `published: false` is left out. If there's a mistake in the data, the program
+-- says where, and writes nothing. The authors are trusted, so HTML in a post stays as it is.
+
+import data/char as char
+import data/list as list
+import data/path (Path)
+import data/path as path
+import data/result as result
+import data/string as string
+import effect/fs as fs
+import effect/process as process
+import text/html as html
+import text/json/types (FromJSON, parse-either, parse-json, to-value)
+import text/markdown as markdown
+import text/show
+import text/uri as uri
+import text/yaml as yaml
+
+export main
+
+main: [IO] Int
+main = do
+  given <- process/args
+  wrong <- (case given of
+      Ok [posts, pages] -> blog (path/from-string posts) (path/from-string pages)
+      _ -> ["usage: blog POSTS PAGES"])
+  ioWrite (string/to-bytes (string/concat-all (list/map (\line -> string/concat line "\n") wrong)))
+  case wrong of
+    [] -> 0
+    _ -> 1
+
+-- | Write the pages, or return what's wrong.
+blog: (posts: Path) -> (pages: Path) -> [IO] List String
+blog posts pages = do
+  listed <- fs/list posts
+  case listed of
+    Err _ -> ["the folder of the posts can't be read"]
+    Ok files -> do
+      found <- each (\file -> read-post posts file) (list/filter (string/has-suffix ".md") files)
+      case result/partition-results found of
+        ([], all) -> do
+          let public = list/filter (\post -> post.about.published /= Some False) all
+          written <- each (\page -> write-page pages page) (index (list/reverse public) : list/map page public)
+          result/errors written
+        (wrong, _) -> wrong
+
+each: forall a b. (a -> [IO] b) -> List a -> [IO] List b
+each action values = case values of
+  [] -> []
+  value : rest -> do
+    first <- action value
+    others <- each action rest
+    first : others
+
+-- Posts
+
+data Post = { name: String, date: String, about: About, body: List markdown/Block }
+
+-- | What the front matter says. Other keys are ignored.
+data About =
+  { title: String
+  , description: Option String
+  , tags: Option (List String)
+  , published: Option Bool
+  }
+  deriving (FromJSON)
+
+read-post: (folder: Path) -> (file: String) -> [IO] Result String Post
+read-post folder file = do
+  input <- fs/read (path/join folder (path/from-string file))
+  case input of
+    Err _ -> Err (string/concat file ": this file can't be read")
+    Ok bytes -> result/map-err (\wrong -> string/concat-all [file, ":", wrong]) (post file bytes)
+
+post: (file: String) -> Bytes -> Result String Post
+post file bytes = do
+  let
+    name = path/stem (path/from-string file)
+    date = string/slice-bytes name 0 10
+  _ <-? (if is-date date then Ok ()
+    else Err "1:1: the name of a post starts with its date, as in 2026-12-31-title.md")
+  text <-? result/from-option "1:1: this file isn't UTF-8" (string/from-bytes bytes)
+  (about, body) <-? divided text
+  Ok (Post { name, date, about, body })
+
+is-date: String -> Bool
+is-date text =
+  let shape = list/map (\c -> if char/is-ascii-digit c then '0' else c) (string/unpack text)
+  in string/pack shape == "0000-00-00"
+
+-- | What the front matter says, and the Markdown after it.
+divided: (text: String) -> Result String (About, List markdown/Block)
+divided text = case markdown/parse options text of
+  markdown/FrontMatter _ markdown/Yaml value : body -> do
+    found <-? about value
+    Ok (found, body)
+  _ -> Err "1:1: a post starts with a line of ---, its data and another ---"
+
+options: markdown/Options
+options = markdown/Options { ..markdown/github, front-matter = True }
+
+about: (value: String) -> Result String About
+about value = case yaml/parse value of
+  Ok json -> result/map-err (string/concat "1:1: ") (parse-either parse-json (to-value json))
+  Err error -> Err (message error)
+
+-- | The value starts in the second line of the file.
+message: yaml/Error -> String
+message error = string/concat-all
+  [show (yaml/error-line error + 1), ":", show (yaml/error-column error), ": ", yaml/error-message error]
+
+-- Pages
+
+data Page = { name: String, html: String }
+
+write-page: (folder: Path) -> Page -> [IO] Result String Unit
+write-page folder page = do
+  let file = string/concat page.name ".html"
+  written <- fs/write (path/join folder (path/from-string file)) (string/to-bytes page.html)
+  case written of
+    Ok _ -> Ok ()
+    Err _ -> Err (string/concat file ": this file can't be written")
+
+page: Post -> Page
+page post = Page
+  { name = post.name
+  , html = layout post.about.title
+      ["<article>\n<h1>", html/escape post.about.title, "</h1>\n<p>", time post, tags post.about, "</p>\n"
+      , markdown/render (markdown/usual markdown/Trusted) post.body
+      , "</article>\n"
+      ]
+  }
+
+index: List Post -> Page
+index posts = Page
+  { name = "index"
+  , html = layout "Posts" ["<h1>Posts</h1>\n<ul>\n", string/concat-all (list/map entry posts), "</ul>\n"]
+  }
+
+entry: Post -> String
+entry post =
+  let
+    address = string/concat (uri/encode post.name) ".html"
+    description = case post.about.description of
+      Some text -> string/concat-all ["<p>", html/escape text, "</p>"]
+      None -> ""
+  in string/concat-all
+    ["<li>", time post, " <a href=\"", address, "\">", html/escape post.about.title, "</a>", description, "</li>\n"]
+
+time: Post -> String
+time post = string/concat-all ["<time>", post.date, "</time>"]
+
+tags: About -> String
+tags about = case about.tags of
+  Some [] -> ""
+  Some names -> string/concat-all [" in ", html/escape (string/join names ", ")]
+  None -> ""
+
+layout: (title: String) -> (body: List String) -> String
+layout title body = string/concat-all
+  ["<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+  , "<meta name=\"viewport\" content=\"width=device-width\">\n<title>", html/escape title, "</title>\n"
+  , "</head>\n<body>\n", string/concat-all body, "</body>\n</html>\n"
+  ]

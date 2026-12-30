@@ -24,6 +24,10 @@ run = "uv run tools/examples.py"
 description = "Test what the specs have no examples of"
 run = "uv run tools/build.py test tests/library.cinch"
 
+[tasks."test:blog"]
+description = "Run the example of a blog"
+run = "uv run tools/blog.py"
+
 [tasks.fmt]
 description = "Format the Cinch code"
 run = "sh tools/fmt.sh"
@@ -35,5 +39,5 @@ run = [
   "uvx ruff check tools",
   "sh tools/fmt.sh --check",
   "uv run tools/readme.py",
-  "uv run tools/build.py check tests/*.cinch examples/*.cinch",
+  "uv run tools/build.py check tests/*.cinch examples/*.cinch examples/*/*.cinch",
 ]

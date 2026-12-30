@@ -98,6 +98,18 @@ def packed_modules() -> set[str]:
     return {text[start : start + length].decode() for start, length in spans}
 
 
+def needed(text: str) -> set[str]:
+    """The modules that a module imports, and those with the rules for its `deriving` clauses.
+
+    workaround: plain-derive
+    """
+    clauses = re.findall(r"\bderiving \(([^)]*)\)", text)
+    names = {name for clause in clauses for name in re.findall(r"\w+", clause)}
+    rules = {re.sub(r"(?<=[a-z])(?=[A-Z])", "-", name).lower() for name in names}
+    imported = re.findall(r"^import ([a-z0-9/-]+)", text, re.MULTILINE)
+    return {*imported, *(f"meta/derive/{rule}" for rule in rules)}
+
+
 def joined(entry: Path) -> str:
     """A program and the modules that it needs as one file, each after those that it needs.
 
@@ -109,8 +121,9 @@ def joined(entry: Path) -> str:
     def add(name: str, file: Path) -> None:
         text = file.read_text()
         done[name] = ""  # until its place in the order is known
-        for module in re.findall(r"^import ([a-z0-9/-]+)", text, re.MULTILINE):
-            places = [ROOT / "src"] if module in packed else [ROOT / "src", LIBRARY]
+        for module in sorted(needed(text)):
+            is_packed = module in packed and not module.startswith("meta/")
+            places = [ROOT / "src"] if is_packed else [ROOT / "src", LIBRARY]
             files = (place / f"{module}.cinch" for place in places)
             found = next((file for file in files if file.is_file()), None)
             if found and module not in done:

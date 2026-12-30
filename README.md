@@ -38,9 +38,9 @@ main = do
   0
 ```
 
-`github` turns on GitHub's extensions, and `common-mark` has none. The other
-[options](src/text/markdown/options.cinch) can be set one by one, as in
-`Options { ..github, front-matter = True }`.
+`github` turns on GitHub's extensions, and `common-mark` has none. The
+[options](src/text/markdown/options.cinch) can also be set one by one, as in
+`Options { ..github, footnotes = False }`.
 
 `to-html` is for documents that anyone can have written. HTML in them shows as
 text, and links only work for `http`, `https`, `mailto` and relative addresses.
@@ -51,6 +51,34 @@ both as they are.
 in bytes, and `lines` and `point` find the line and the column.
 [docs/differences.md](docs/differences.md) lists where the result isn't the same
 as in cmark, on GitHub or in mdast.
+
+## Front matter
+
+With the option `front-matter`, a document can start with data in YAML between
+two lines of `---`, or in TOML between two of `+++`. The first node of the tree
+is then a `FrontMatter` with that text. To read YAML into a record, use Cinch's
+`text/yaml`, and derive `FromJSON` for the record:
+
+```cinch
+divided text = case markdown/parse options text of
+  markdown/FrontMatter _ markdown/Yaml value : body -> do
+    found <-? about value
+    Ok (found, body)
+  _ -> Err "1:1: a post starts with a line of ---, its data and another ---"
+```
+
+```cinch
+about value = case yaml/parse value of
+  Ok json -> result/map-err (string/concat "1:1: ") (parse-either parse-json (to-value json))
+  Err error -> Err (message error)
+```
+
+[examples/blog/blog.cinch](examples/blog/blog.cinch) is the whole program. It
+reads a folder of posts like Jekyll's, and writes a page for each and an index.
+
+`text/yaml` reads only part of YAML. A string over several lines is an error
+unless it follows a `|` or a `>`, and so is a list that isn't indented further
+than its key.
 
 ## Syntax of your own
 

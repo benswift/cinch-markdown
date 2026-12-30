@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def main() -> int:
     text = (ROOT / "README.md").read_text()
     blocks = re.findall(r"^```cinch\n(.*?)^```", text, re.DOTALL | re.MULTILINE)
-    examples = [file.read_text() for file in (ROOT / "examples").glob("*.cinch")]
+    examples = [file.read_text() for file in (ROOT / "examples").rglob("*.cinch")]
     strange = [
         block for block in blocks if not any(block in example for example in examples)
     ]
