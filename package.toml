@@ -1,0 +1,7 @@
+schema = 2
+name = "benswift/markdown"
+version = "0.1.0"
+
+modules = [
+  { name = "markdown", path = "src/markdown.cinch" },
+]

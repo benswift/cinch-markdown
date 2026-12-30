@@ -1,0 +1,30 @@
+[tools]
+rust = "1.100.1"
+# Cinch needs Clang 19 or newer. tools/setup.sh links it as `clang`, and macOS has its own.
+"conda:clang-21" = { version = "21.1.8", os = ["linux"] }
+shellcheck = "latest"
+uv = "latest"
+
+[env]
+_.path = [".work/cinch/seed/target/release", ".work/bin"]
+
+[tasks.setup]
+description = "Fetch and build the compiler, and fetch the specs and cmark's tests"
+run = "sh tools/setup.sh"
+
+[tasks.test]
+description = "Run the specs' examples and cmark's pathological input on both compilers"
+run = "uv run tools/examples.py"
+
+[tasks.fmt]
+description = "Format the Cinch code"
+run = ".work/cinch/build/bootstrap/stage3/cinch fmt src tests"
+
+[tasks.lint]
+description = "Check the scripts, the layout of the Cinch code, and every module on both compilers"
+run = [
+  "shellcheck tools/*.sh",
+  "uvx ruff check tools",
+  ".work/cinch/build/bootstrap/stage3/cinch fmt --check src tests",
+  "uv run tools/build.py check tests/render.cinch",
+]

@@ -1,0 +1,27 @@
+# cinch-markdown
+
+A Markdown library for [Cinch](https://cinch.systems/), written in Cinch. It's
+meant to parse CommonMark and GitHub's extensions into a tree with source
+positions, and to render HTML from the tree.
+
+There's no parser yet, only the tests for one. `markdown/to-html` returns the
+whole text as one paragraph.
+
+## Development
+
+[mise](https://mise.jdx.dev/) gets the tools:
+
+```sh
+mise run setup
+mise run test
+```
+
+`setup` also fetches the CommonMark and GitHub specs and cmark's tests, which
+aren't part of this repository. `test` builds a small program with both of
+Cinch's compilers and compares its HTML with that of each example, byte for
+byte. Nine examples in GitHub's spec, which is based on CommonMark 0.29,
+contradict CommonMark 0.31.2. They don't count.
+
+## Licence
+
+[Apache 2.0](LICENSE)
