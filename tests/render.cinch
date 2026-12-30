@@ -1,0 +1,46 @@
+-- | Renders documents for tools/examples.py: `render FILE` reads a JSON array of objects with
+-- the text of a document in `markdown`, and writes a JSON array of their HTML.
+
+import data/json (JArr, JArrEnd, JObj, JObjEnd, JStr, Json)
+import data/path as path
+import data/string as string
+import effect/fs as fs
+import effect/process as process
+import text/json as json
+import text/parse (Failed, Parsed)
+
+import markdown as markdown
+
+export main
+
+rendered: Json -> Option Json
+rendered documents = case documents of
+  JArr document rest -> do
+    source <-? field "markdown" document
+    others <-? rendered rest
+    Some (JArr (JStr (markdown/to-html source)) others)
+  JArrEnd -> Some JArrEnd
+  _ -> None
+
+field: String -> Json -> Option String
+field name object = case object of
+  JObj key (JStr text) _ | key == name -> Some text
+  JObj _ _ rest -> field name rest
+  _ -> None
+
+main: [IO] Int
+main = do
+  given <- process/args
+  case given of
+    Ok [name] -> do
+      input <- fs/read (path/from-string name)
+      case input of
+        Err _ -> 3
+        Ok text -> case json/parse-json name text of
+          Failed _ -> 4
+          Parsed documents _ -> case rendered documents of
+            None -> 5
+            Some results -> do
+              ioWrite (string/to-bytes (json/print results))
+              0
+    _ -> 2

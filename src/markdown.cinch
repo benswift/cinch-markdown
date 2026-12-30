@@ -1,0 +1,13 @@
+-- | Markdown, as CommonMark 0.31.2 defines it, with GitHub's extensions.
+
+import data/string as string
+import text/html (escape)
+import text/scan (string-strip)
+
+export to-html
+
+-- | The HTML of a document. There's no parser yet, so the whole text is one paragraph.
+to-html: String -> String
+to-html source = case string-strip source of
+  "" -> ""
+  text -> string/concat-all ["<p>", escape text, "</p>\n"]

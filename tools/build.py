@@ -1,0 +1,161 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# ///
+"""Check or build a program that uses the library, on the seed and on Stage 3.
+
+    tools/build.py check FILE...
+    tools/build.py build seed|stage3 FILE OUTPUT
+
+Both compilers look for modules beside the entry file, and the seed also writes there. In this
+project they'd follow package.toml, which doesn't have the tests. So each build gets a folder
+of its own outside the project.
+"""
+
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CINCH = ROOT / ".work/cinch"
+STAGE3 = CINCH / "build/bootstrap/stage3"
+LIBRARY = CINCH / "packages/stdlib"
+PLACES = [ROOT / "src", ROOT / "tests"]
+
+
+class BuildError(Exception):
+    """What a compiler said about a program that it doesn't accept."""
+
+
+def compilers() -> list[str]:
+    """Stage 3 is only there if a shared toolchain is, because setup builds just the seed."""
+    return ["seed", "stage3"] if (STAGE3 / "cinch").exists() else ["seed"]
+
+
+def run(command: list[str | Path], folder: Path, **settings: str) -> None:
+    done = subprocess.run(
+        command,
+        cwd=folder,
+        env=os.environ | settings,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        notes = [file.read_text() for file in folder.glob("*.diagnostics")]
+        raise BuildError("\n".join([done.stdout, done.stderr, *notes]).strip())
+
+
+def seed(task: str, entry: Path, folder: Path) -> Path:
+    for place in PLACES:
+        for source in place.iterdir():
+            (folder / source.name).symlink_to(source)
+    copy = folder / "entry-point.cinch"
+    shutil.copy(entry, copy)
+    program = folder / "program"
+    # workaround: closure-with-old-layout
+    options = ["--no-specialise-arguments"]
+    if task == "build":
+        options += ["--opt-level", "3", "-o", str(program)]
+    run(["cinch", task, copy, *options], folder, CINCH_BASE_ARTIFACT="0")
+    return program
+
+
+def packed_modules() -> set[str]:
+    """The modules of the library that Stage 3 has in compiled form, in `base.cpk`."""
+    data = (STAGE3 / "base.cpk").read_bytes()
+
+    def section(at: int) -> bytes:
+        start, length = struct.unpack_from("<II", data, at)
+        return data[start : start + length]
+
+    strings, rows = section(16), section(24)
+    text = strings[struct.unpack_from("<I", strings)[0] * 8 + 4 :]
+    spans = (struct.unpack_from("<II", rows, at) for at in range(0, len(rows), 36))
+    return {text[start : start + length].decode() for start, length in spans}
+
+
+def joined(entry: Path) -> str:
+    """A program and the modules that it needs as one file, each after those that it needs.
+
+    workaround: plain-library-import
+    """
+    packed = packed_modules()
+    done: dict[str, str] = {}
+
+    def add(name: str, file: Path) -> None:
+        text = file.read_text()
+        done[name] = ""  # until its place in the order is known
+        for module in re.findall(r"^import ([a-z0-9/-]+)", text, re.MULTILINE):
+            places = PLACES if module in packed else [*PLACES, LIBRARY]
+            files = (place / f"{module}.cinch" for place in places)
+            found = next((file for file in files if file.is_file()), None)
+            if found and module not in done:
+                add(module, found)
+        del done[name]
+        done[name] = f"-- source: {name}.cinch\n{text}"
+
+    add("main", entry)
+    return "\n".join(done.values())
+
+
+def stage3(task: str, entry: Path, folder: Path) -> Path:
+    (folder / "joined.cinch").write_text(joined(entry))
+    start = [STAGE3 / "cinch", "--interfaces", STAGE3 / "base.cpk"]
+    if task == "check":
+        run([*start, "--check-types", "joined.cinch", "check"], folder)
+    else:
+        objects = STAGE3 / "base-objects.json"
+        runtime = re.search(r'"runtime_archive": *"([^"]+)"', objects.read_text())
+        if not runtime:
+            raise BuildError(f"{objects} names no runtime")
+        clang = shutil.which("clang") or "clang"
+        command = [*start, "--objects", objects, "build", "--clang", clang]
+        run([*command, runtime[1], folder / "program", "joined.cinch"], folder)
+    return folder / "program.exe"
+
+
+def build(compiler: str, entry: Path, output: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="cinch-markdown.") as name:
+        make = {"seed": seed, "stage3": stage3}[compiler]
+        shutil.copy(make("build", entry.resolve(), Path(name)), output)
+
+
+def check(entry: Path) -> bool:
+    fine = True
+    for compiler in compilers():
+        with tempfile.TemporaryDirectory(prefix="cinch-markdown.") as name:
+            try:
+                {"seed": seed, "stage3": stage3}[compiler](
+                    "check", entry.resolve(), Path(name)
+                )
+                print(f"ok {entry} on {compiler}")
+            except BuildError as error:
+                print(f"FAILED {entry} on {compiler}\n{error}")
+                fine = False
+    return fine
+
+
+def main(arguments: list[str]) -> int:
+    match arguments:
+        case ["check", *files] if files:
+            fine = [check(Path(file)) for file in files]
+            return 0 if all(fine) else 1
+        case ["build", compiler, file, output] if compiler in compilers():
+            try:
+                build(compiler, Path(file), Path(output))
+            except BuildError as error:
+                print(error, file=sys.stderr)
+                return 1
+            return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
