@@ -7,9 +7,9 @@
     tools/build.py check FILE...
     tools/build.py build seed|stage3 FILE OUTPUT
 
-Both compilers look for modules beside the entry file, and the seed also writes there. In this
-project they'd follow package.toml, which doesn't have the tests. So each build gets a folder
-of its own outside the project.
+Each build gets a folder of its own outside the project, because the seed writes beside the
+program. There the program is a package that depends on this one, so package.toml has to list
+every module. Stage 3 gets the program and all of its modules as one file.
 """
 
 import os
@@ -26,7 +26,15 @@ ROOT = Path(__file__).resolve().parent.parent
 CINCH = ROOT / ".work/cinch"
 STAGE3 = CINCH / "build/bootstrap/stage3"
 LIBRARY = CINCH / "packages/stdlib"
-PLACES = [ROOT / "src", ROOT / "tests"]
+PACKAGE = f"""
+schema = 2
+name = "test/program"
+version = "0.1.0"
+modules = [{{ path = "main.cinch" }}]
+
+[dependencies]
+"benswift/markdown" = {{ path = "{ROOT}" }}
+"""
 
 
 class BuildError(Exception):
@@ -53,10 +61,8 @@ def run(command: list[str | Path], folder: Path, **settings: str) -> None:
 
 
 def seed(task: str, entry: Path, folder: Path) -> Path:
-    for place in PLACES:
-        for source in place.iterdir():
-            (folder / source.name).symlink_to(source)
-    copy = folder / "entry-point.cinch"
+    (folder / "package.toml").write_text(PACKAGE)
+    copy = folder / "main.cinch"
     shutil.copy(entry, copy)
     program = folder / "program"
     # workaround: closure-with-old-layout
@@ -93,7 +99,7 @@ def joined(entry: Path) -> str:
         text = file.read_text()
         done[name] = ""  # until its place in the order is known
         for module in re.findall(r"^import ([a-z0-9/-]+)", text, re.MULTILINE):
-            places = PLACES if module in packed else [*PLACES, LIBRARY]
+            places = [ROOT / "src"] if module in packed else [ROOT / "src", LIBRARY]
             files = (place / f"{module}.cinch" for place in places)
             found = next((file for file in files if file.is_file()), None)
             if found and module not in done:
