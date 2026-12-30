@@ -55,6 +55,9 @@ def compilers() -> list[str]:
 
 
 def run(command: list[str | Path], folder: Path, **settings: str) -> None:
+    # Stage 3 is a Cinch program too. CINCH_RC_DEBUG is for the programs that it builds, and with
+    # it the compiler itself would run out of memory.
+    settings = {"CINCH_RC_DEBUG": "0"} | settings
     done = subprocess.run(
         command,
         cwd=folder,

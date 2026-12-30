@@ -5,7 +5,8 @@ standard library. Read [README.md](README.md) for what it does.
 
 - Run project commands with `mise exec --` or `mise run`: `setup` once, then
   `lint` and `test` before each commit. Both compilers have to pass, and CI only
-  has the seed.
+  has the seed. After a change to the Cinch code, also run `test` with
+  `CINCH_RC_DEBUG=1`, which finds uses of freed memory.
 - `tools/examples.py --show SUITE NUMBER` prints one example with what each
   compiler makes of it. After a change that makes more pass, run it with
   `--record`, and commit `tests/passing.txt` along with the change.

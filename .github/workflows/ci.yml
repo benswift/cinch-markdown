@@ -43,3 +43,7 @@ jobs:
         run: mise run lint
       - name: Test
         run: mise run test
+      - name: Test with memory checks
+        run: mise run test
+        env:
+          CINCH_RC_DEBUG: "1"
