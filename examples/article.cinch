@@ -1,0 +1,90 @@
+-- | `article FILE` writes the HTML of an article. The author is trusted, so HTML in the text
+-- stays as it is, and some of the Markdown has a meaning of its own:
+--
+-- - A block of code for `mermaid` is a diagram.
+-- - A block of code for `note` is Markdown, and shows in a box.
+-- - A link to `symbol:data/list/map` goes to the documentation of that function.
+-- - A heading of level 2 has a name that links can go to.
+--
+-- The title is in the front matter, so a heading of level 1 is an error.
+
+import data/char as char
+import data/list as list
+import data/path as path
+import data/string as string
+import effect/fs as fs
+import effect/process as process
+import text/html as html
+import text/markdown as markdown
+import text/show
+
+export main
+
+main: [IO] Int
+main = do
+  given <- process/args
+  case given of
+    Ok [name] -> do
+      input <- fs/read (path/from-string name)
+      case input of
+        Err _ -> failed "the file can't be read"
+        Ok bytes -> case string/from-bytes bytes of
+          None -> failed "the file isn't UTF-8"
+          Some source -> case article source of
+            Err wrong -> failed (string/concat-all [name, ":", wrong])
+            Ok text -> do
+              ioWrite (string/to-bytes text)
+              0
+    _ -> failed "usage: article FILE"
+
+failed: String -> [IO] Int
+failed message = do
+  ioWrite (string/to-bytes (string/concat message "\n"))
+  1
+
+article: String -> Result String String
+article source =
+  let blocks = markdown/parse options source
+  in case list/filter-map (misplaced (markdown/lines source)) blocks of
+       [] -> Ok (markdown/render house-style blocks)
+       wrong : _ -> Err wrong
+
+options: markdown/Options
+options = markdown/Options { ..markdown/github, front-matter = True }
+
+misplaced: markdown/Lines -> markdown/Block -> Option String
+misplaced lines block = case block of
+  markdown/Heading span 1 _ ->
+    let place = markdown/point lines span.start
+    in Some (string/concat-all [show place.line, ":", show place.column, ": the title goes in the front matter"])
+  _ -> None
+
+house-style: markdown/Renderer
+house-style = markdown/Renderer { trust = markdown/Trusted, block = show-block, inline = show-inline }
+
+show-block: markdown/Block -> markdown/Shown
+show-block block = case block of
+  markdown/Code _ "mermaid" _ -> markdown/Tagged "<pre class=\"mermaid\">" "</pre>"
+  markdown/Code _ "note" text -> markdown/Instead (note text)
+  markdown/Heading _ 2 children ->
+    markdown/Tagged (string/concat-all ["<h2 id=\"", name-of children, "\">"]) "</h2>"
+  _ -> markdown/Usual
+
+show-inline: markdown/Inline -> markdown/Shown
+show-inline inline = case inline of
+  markdown/Link _ url _ _ | string/has-prefix "symbol:" url ->
+    let name = string/slice-bytes url 7 (string/byte-length url)
+    in markdown/Tagged (string/concat-all ["<a href=\"/library/", html/escape name, "\">"]) "</a>"
+  _ -> markdown/Usual
+
+note: String -> String
+note text =
+  let blocks = markdown/parse markdown/github text
+  in string/concat-all ["<aside>\n", markdown/render (markdown/usual markdown/Trusted) blocks, "</aside>"]
+
+-- | A name of small letters, digits and hyphens.
+name-of: List markdown/Inline -> String
+name-of children =
+  let characters = string/unpack (markdown/plain-text children)
+  in string/pack
+    (list/map (\c -> if char/is-ascii-alpha-numeric c then char/to-lower-ascii c else '-') characters)

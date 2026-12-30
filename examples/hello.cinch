@@ -1,0 +1,9 @@
+import data/string as string
+import text/markdown as markdown
+
+export main
+
+main: [IO] Int
+main = do
+  ioWrite (string/to-bytes (markdown/to-html markdown/github "Hello, *world*\n"))
+  0
