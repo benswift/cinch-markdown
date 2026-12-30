@@ -1,0 +1,395 @@
+-- | Tests for what the specs have no examples of: the places of nodes, documents that nobody
+-- has to trust, HTML from the caller, line endings, front matter and limits.
+
+import data/list as list
+import data/option
+import data/string as string
+import effect/test (Case, Check, assert, assert-eq, render-report, report-ok, run-suite)
+import text/show
+
+import text/markdown as markdown
+
+export main
+
+main: [IO] Int
+main = do
+  report <- run-suite cases
+  ioWrite (string/to-bytes (render-report report))
+  if report-ok report then 0 else 1
+
+cases: List Case
+cases =
+  [Case "each node knows its place" places
+  , Case "places are right in every line of a container" places-in-containers
+  , Case "lines and columns" lines-and-columns
+  , Case "HTML shows as text" html-as-text
+  , Case "links that can run code don't work" unsafe-links
+  , Case "attributes can't end early" attributes
+  , Case "GitHub's filter" filtered
+  , Case "HTML from the caller" from-the-caller
+  , Case "line endings" line-endings
+  , Case "characters that aren't text" odd-characters
+  , Case "front matter" front-matter
+  , Case "without extensions" without-extensions
+  , Case "footnotes" footnotes
+  , Case "plain text" plain-text
+  , Case "limits" limits
+  ]
+
+-- | Compare the HTML of some documents that nobody trusts.
+show-as: List (String, String) -> List Check
+show-as pairs = list/map (\(source, html) -> assert-eq source html (markdown/to-html markdown/github source)) pairs
+
+-- A tree as text
+
+-- | A node, whatever its kind, with those inside of it.
+data Node
+  | Node: (kind: String) -> markdown/Span -> List Node -> Node
+
+-- | A line for each node, with its kind and what its span covers.
+outline: markdown/Options -> String -> List String
+outline options source = lines-of source "" (of-blocks (markdown/parse options source)) []
+
+lines-of: (source: String) -> (indent: String) -> List Node -> (after: List String) -> List String
+lines-of source indent nodes after = case nodes of
+  [] -> after
+  Node kind span children : rest ->
+    let line = string/concat-all [indent, kind, ": ", in-one-line (string/slice-bytes source span.start span.end)]
+    in line : lines-of source (string/concat indent "  ") children (lines-of source indent rest after)
+
+in-one-line: String -> String
+in-one-line text = string/pack (list/map (\character -> if character == '\n' then '/' else character) (string/unpack text))
+
+outline-is: (source: String) -> List String -> Check
+outline-is source expected =
+  assert-eq source (string/join expected "\n") (string/join (outline markdown/github source) "\n")
+
+of-blocks: List markdown/Block -> List Node
+of-blocks blocks = case blocks of
+  [] -> []
+  block : rest ->
+    let node = case block of
+          markdown/Paragraph span children -> Node "Paragraph" span (of-inlines children)
+          markdown/Heading span _ children -> Node "Heading" span (of-inlines children)
+          markdown/ThematicBreak span -> Node "ThematicBreak" span []
+          markdown/BlockQuote span children -> Node "BlockQuote" span (of-blocks children)
+          markdown/BulletList span _ items -> Node "BulletList" span (of-items items)
+          markdown/OrderedList span _ _ items -> Node "OrderedList" span (of-items items)
+          markdown/Code span _ _ -> Node "Code" span []
+          markdown/Html span _ -> Node "Html" span []
+          markdown/Definition span _ _ _ -> Node "Definition" span []
+          markdown/Table span _ header rows -> Node "Table" span (list/map of-row (header : rows))
+          markdown/FootnoteDefinition span _ children -> Node "FootnoteDefinition" span (of-blocks children)
+          markdown/FrontMatter span _ _ -> Node "FrontMatter" span []
+    in node : of-blocks rest
+
+of-items: List markdown/Item -> List Node
+of-items items = case items of
+  [] -> []
+  markdown/Item { span, checked = _, children } : rest -> Node "Item" span (of-blocks children) : of-items rest
+
+of-row: markdown/Row -> Node
+of-row row = Node "Row" row.span (list/map of-cell row.cells)
+
+of-cell: markdown/Cell -> Node
+of-cell cell = Node "Cell" cell.span (of-inlines cell.children)
+
+of-inlines: List markdown/Inline -> List Node
+of-inlines inlines = case inlines of
+  [] -> []
+  inline : rest ->
+    let node = case inline of
+          markdown/Text span _ -> Node "Text" span []
+          markdown/Emphasis span children -> Node "Emphasis" span (of-inlines children)
+          markdown/Strong span children -> Node "Strong" span (of-inlines children)
+          markdown/Delete span children -> Node "Delete" span (of-inlines children)
+          markdown/InlineCode span _ -> Node "InlineCode" span []
+          markdown/Break span -> Node "Break" span []
+          markdown/Link span _ _ children -> Node "Link" span (of-inlines children)
+          markdown/Image span _ _ children -> Node "Image" span (of-inlines children)
+          markdown/InlineHtml span _ -> Node "InlineHtml" span []
+          markdown/FootnoteReference span _ -> Node "FootnoteReference" span []
+    in node : of-inlines rest
+
+places: Unit -> List Check
+places _ =
+  [outline-is "# A *b*  \n\n`c`\\\n![d](e) <f> &amp; www.g.h [^i]\n\n[^i]: ~~j~~\n"
+      ["Heading: # A *b*"
+      , "  Text: A "
+      , "  Emphasis: *b*"
+      , "    Text: b"
+      , "Paragraph: `c`\\/![d](e) <f> &amp; www.g.h [^i]"
+      , "  InlineCode: `c`"
+      , "  Break: \\/"
+      , "  Image: ![d](e)"
+      , "    Text: d"
+      , "  Text:  "
+      , "  InlineHtml: <f>"
+      , "  Text:  &amp; "
+      , "  Link: www.g.h"
+      , "    Text: www.g.h"
+      , "  Text:  "
+      , "  FootnoteReference: [^i]"
+      , "FootnoteDefinition: [^i]: ~~j~~"
+      , "  Paragraph: ~~j~~"
+      , "    Delete: ~~j~~"
+      , "      Text: j"
+      ]
+  , outline-is "a | b\n--|--\n`c` | d\\|e\n"
+      ["Table: a | b/--|--/`c` | d\\|e"
+      , "  Row: a | b"
+      , "    Cell: a"
+      , "      Text: a"
+      , "    Cell: b"
+      , "      Text: b"
+      , "  Row: `c` | d\\|e"
+      , "    Cell: `c`"
+      , "      InlineCode: `c`"
+      , "    Cell: d\\|e"
+      , "      Text: d\\|e"
+      ]
+  ]
+
+places-in-containers: Unit -> List Check
+places-in-containers _ =
+  [outline-is "> - *a\n>   b*\n> - [x] c\n>\n>       d\n"
+      ["BlockQuote: > - *a/>   b*/> - [x] c/>/>       d"
+      , "  BulletList: - *a/>   b*/> - [x] c/>/>       d"
+      , "    Item: - *a/>   b*"
+      , "      Paragraph: *a/>   b*"
+      , "        Emphasis: *a/>   b*"
+      , "          Text: a/>   b"
+      , "    Item: - [x] c/>/>       d"
+      , "      Paragraph: c"
+      , "        Text: c"
+      , "      Code:     d"
+      ]
+  ]
+
+lines-and-columns: Unit -> List Check
+lines-and-columns _ =
+  let
+    source = string/concat-all ["é\r\n", string/repeat 300 "ü", "x\ry\n"]
+    at text offset =
+      let point = markdown/point (markdown/lines text) offset
+      in string/concat-all [show point.line, ":", show point.column]
+  in
+    [assert-eq "the start" "1:1" (at source 0)
+    , assert-eq "after a character of two bytes" "1:2" (at source 2)
+    , assert-eq "the second line" "2:1" (at source 4)
+    , assert-eq "far into a line" "2:301" (at source 604)
+    , assert-eq "after a carriage return" "3:1" (at source 606)
+    , assert-eq "the end" "4:1" (at source (string/byte-length source))
+    , assert-eq "a byte order mark has no column" "1:1" (at "\u{FEFF}a" 3)
+    ]
+
+html-as-text: Unit -> List Check
+html-as-text _ = show-as
+  [("<b>a</b>", "<p>&lt;b&gt;a&lt;/b&gt;</p>\n")
+  , ("<div>a\n</div>\n", "<p>&lt;div&gt;a\n&lt;/div&gt;\n</p>\n")
+  , ("a <b onclick=\"c()\">d</b>", "<p>a &lt;b onclick=&quot;c()&quot;&gt;d&lt;/b&gt;</p>\n")
+  , ("a <!-- b --> c", "<p>a &lt;!-- b --&gt; c</p>\n")
+  ]
+
+unsafe-links: Unit -> List Check
+unsafe-links _ = show-as
+  [("[a](javascript:b)", "<p>a</p>\n")
+  , ("[a](JavaScript:b)", "<p>a</p>\n")
+  , ("[a](&#106;avascript:b)", "<p>a</p>\n")
+  , ("[a](java&#10;script:b)", "<p>a</p>\n")
+  , ("[a](&#1;javascript:b)", "<p>a</p>\n")
+  , ("[a](javascript&colon;b)", "<p>a</p>\n")
+  , ("[a][b]\n\n[b]: vbscript:c", "<p>a</p>\n")
+  , ("<javascript:a>", "<p>javascript:a</p>\n")
+  , ("![a](data:image/svg+xml,b)", "<p>a</p>\n")
+  , ("[a](b:c)", "<p>a</p>\n")
+  , ("[a](b/c:d)", "<p><a href=\"b/c:d\">a</a></p>\n")
+  , ("[a](?b:c)", "<p><a href=\"?b:c\">a</a></p>\n")
+  , ("[a](HTTPS://b)", "<p><a href=\"HTTPS://b\">a</a></p>\n")
+  , ("[a](mailto:b@c.d)", "<p><a href=\"mailto:b@c.d\">a</a></p>\n")
+  ]
+
+attributes: Unit -> List Check
+attributes _ = show-as
+  [("[a](<b\"c>)", "<p><a href=\"b%22c\">a</a></p>\n")
+  , ("[a](b '\"><c>')", "<p><a href=\"b\" title=\"&quot;&gt;&lt;c&gt;\">a</a></p>\n")
+  , ("![\"><a>](b)", "<p><img src=\"b\" alt=\"&quot;&gt;\" /></p>\n")
+  , ("``` \"><a>\n```", "<pre><code class=\"language-&quot;&gt;&lt;a&gt;\"></code></pre>\n")
+  ]
+
+filtered: Unit -> List Check
+filtered _ =
+  let html source = markdown/render (markdown/usual markdown/Filtered) (markdown/parse markdown/github source)
+  in
+    [assert-eq "a block" "&lt;script>a&lt;/SCRIPT> <b>c</b>\n" (html "<script>a</SCRIPT> <b>c</b>\n")
+    , assert-eq "in a paragraph" "<p>a &lt;title> <b></p>\n" (html "a <title> <b>")
+    , assert-eq "a tag with a longer name" "<p>a <titles></p>\n" (html "a <titles>")
+    , assert-eq "links stay" "<p><a href=\"javascript:b\">a</a></p>\n" (html "[a](javascript:b)")
+    ]
+
+-- | HTML that a site could want: headings with a name, formulas, a box around tables, links of
+-- its own, and no quotes.
+for-site: markdown/Renderer
+for-site = markdown/Renderer { trust = markdown/Untrusted, block = own-block, inline = own-inline }
+
+own-block: markdown/Block -> markdown/Shown
+own-block block = case block of
+  markdown/Heading _ _ children ->
+    markdown/Tagged (string/concat-all ["<h1 id=\"", markdown/plain-text children, "\">"]) "</h1>"
+  markdown/Code _ "math" value -> markdown/Instead (string/concat-all ["<math>", value, "</math>"])
+  markdown/Code _ _ _ -> markdown/Tagged "<pre>" "</pre>"
+  markdown/Table _ _ _ _ -> markdown/Around "<div>" "</div>"
+  markdown/BlockQuote _ _ -> markdown/Instead ""
+  markdown/FootnoteDefinition _ label _ -> markdown/Tagged (string/concat-all ["<li>", label, ": "]) "</li>"
+  _ -> markdown/Usual
+
+own-inline: markdown/Inline -> markdown/Shown
+own-inline inline = case inline of
+  markdown/Link _ url _ _ -> markdown/Tagged (string/concat-all ["<a target=\"_blank\" href=\"", url, "\">"]) "</a>"
+  markdown/Image _ _ _ children -> markdown/Instead (string/concat-all ["(", markdown/plain-text children, ")"])
+  markdown/Strong _ _ -> markdown/Around "[" "]"
+  _ -> markdown/Usual
+
+from-the-caller: Unit -> List Check
+from-the-caller _ =
+  let shows source html = assert-eq source html (markdown/render for-site (markdown/parse markdown/github source))
+  in
+    [shows "# a *b*" "<h1 id=\"a b\">a <em>b</em></h1>\n"
+    , shows "- # a\n- b" "<ul>\n<li>\n<h1 id=\"a\">a</h1>\n</li>\n<li>b</li>\n</ul>\n"
+    , shows "``` math\na < b\n```" "<math>a < b\n</math>\n"
+    , shows "```\na < b\n```" "<pre>a &lt; b\n</pre>\n"
+    , shows "a\n-" "<h1 id=\"a\">a</h1>\n"
+    , shows "a|\n-|" "<div><table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n</div>\n"
+    , shows "a\n\n> b\n\nc" "<p>a</p>\n<p>c</p>\n"
+    , shows "[a *b*](c)" "<p><a target=\"_blank\" href=\"c\">a <em>b</em></a></p>\n"
+    , shows "![a](b) **c**" "<p>(a) [<strong>c</strong>]</p>\n"
+    ]
+
+line-endings: Unit -> List Check
+line-endings _ =
+  let
+    lines =
+      ["---", "a: b", "---", "# c", "", "    d", "", "    e", "", "<f>", "g", "", "- h  ", "  i \\", "  <j", "  k>"
+      , "", "```", "l", "", "```", "", "m | n", "--|--", "o | p", "", "[q](r 's", "t') `u", "v`", ""
+      ]
+    options = markdown/Options { ..markdown/github, front-matter = True }
+    html ending = markdown/render (markdown/usual markdown/Trusted) (markdown/parse options (string/join lines ending))
+  in
+    [assert-eq "a carriage return and a line feed" (html "\n") (html "\r\n")
+    , assert-eq "a carriage return" (html "\n") (html "\r")
+    ]
+
+odd-characters: Unit -> List Check
+odd-characters _ = show-as
+  [("a\u{0}`b\u{0}`", "<p>a\u{FFFD}<code>b\u{FFFD}</code></p>\n")
+  , ("[a](b\u{0})", "<p><a href=\"b%EF%BF%BD\">a</a></p>\n")
+  , ("\u{FEFF}# a", "<h1>a</h1>\n")
+  ]
+
+front-matter: Unit -> List Check
+front-matter _ =
+  let
+    options = markdown/Options { ..markdown/github, front-matter = True }
+    found source = case markdown/parse options source of
+      markdown/FrontMatter _ markdown/Yaml value : _ -> string/concat "yaml " value
+      markdown/FrontMatter _ markdown/Toml value : _ -> string/concat "toml " value
+      _ -> "none"
+  in
+    [assert-eq "YAML" "yaml a: b\n" (found "---\na: b\n---\nc")
+    , assert-eq "TOML" "toml a = 1\n" (found "+++\na = 1\n+++\n")
+    , assert-eq "nothing in it" "yaml " (found "---\n---")
+    , assert-eq "spaces after the marks" "yaml a\n" (found "--- \na\n---\t\n")
+    , assert-eq "a line like the other form's" "yaml +++\n" (found "---\n+++\n---")
+    , assert-eq "no end" "none" (found "---\na: b\n")
+    , assert-eq "not in the first line" "none" (found "\n---\na: b\n---\n")
+    , assert-eq "four marks" "none" (found "----\na: b\n----\n")
+    , assert-eq "its place" "FrontMatter: ---/a/---\nParagraph: b\n  Text: b" (string/join (outline options "---\na\n---\nb") "\n")
+    , assert-eq "it doesn't show" "<p>b</p>\n" (markdown/to-html options "---\na\n---\nb")
+    , assert-eq "only if it's asked for" "<hr />\n<h2>a</h2>\n<p>b</p>\n" (markdown/to-html markdown/github "---\na\n---\nb")
+    ]
+
+without-extensions: Unit -> List Check
+without-extensions _ =
+  let shows source html = assert-eq source html (markdown/to-html markdown/common-mark source)
+  in
+    [shows "~~a~~ www.b.c d@e.f" "<p>~~a~~ www.b.c d@e.f</p>\n"
+    , shows "a|b\n-|-" "<p>a|b\n-|-</p>\n"
+    , shows "- [ ] a" "<ul>\n<li>[ ] a</li>\n</ul>\n"
+    , shows "a[^b]\n\n[^b]: c" "<p>a<a href=\"c\">^b</a></p>\n"
+    ]
+
+footnotes: Unit -> List Check
+footnotes _ =
+  let
+    source = "[^a]: b[^c]\n\nd[^e] f[^A]\n\n[^c]: > g\n\n[^e]: h\n\n[^i]: j[^i]\n"
+    html =
+      ["<p>d", to-note "e" "1", " f", to-note "a" "2", "</p>\n"
+      , "<section class=\"footnotes\" data-footnotes>\n<ol>\n"
+      , "<li id=\"fn-e\">\n<p>h ", to-text "e" "1", "</p>\n</li>\n"
+      , "<li id=\"fn-a\">\n<p>b", to-note "c" "3", " ", to-text "a" "2", "</p>\n</li>\n"
+      , "<li id=\"fn-c\">\n<blockquote>\n<p>g</p>\n</blockquote>\n", to-text "c" "3", "\n</li>\n"
+      , "</ol>\n</section>\n"
+      ]
+  in show-as [(source, string/concat-all html)]
+
+to-note: (label: String) -> (number: String) -> String
+to-note label number = string/concat-all
+  ["<sup class=\"footnote-ref\"><a href=\"#fn-", label, "\" id=\"fnref-", label, "\" data-footnote-ref>", number
+  , "</a></sup>"
+  ]
+
+to-text: (label: String) -> (number: String) -> String
+to-text label number = string/concat-all
+  ["<a href=\"#fnref-", label, "\" class=\"footnote-backref\" data-footnote-backref data-footnote-backref-idx=\""
+  , number, "\" aria-label=\"Back to reference ", number, "\">↩</a>"
+  ]
+
+plain-text: Unit -> List Check
+plain-text _ = case markdown/parse markdown/github "a *b* `c` ![d](e) <f>&lt;\\*\ng" of
+  [markdown/Paragraph _ children] ->
+    [assert-eq "the text of all inlines" "a b c d <*\ng" (markdown/plain-text children)
+    , assert-eq "a language" "rust" (markdown/language "rust ignore")
+    , assert-eq "no language" "" (markdown/language "")
+    ]
+  _ -> [assert "one paragraph" False]
+
+-- Limits
+
+depth: Node -> Nat
+depth node = case node of
+  Node _ _ children -> 1 + list/foldl (\deepest child -> larger deepest (depth child)) 0 children
+
+larger: Nat -> Nat -> Nat
+larger a b = if a < b then b else a
+
+count: String -> List Node -> Nat
+count kind nodes = list/foldl (\total node -> total + count-in kind node) 0 nodes
+
+count-in: String -> Node -> Nat
+count-in kind node = case node of
+  Node its-kind _ children ->
+    list/foldl (\total child -> total + count-in kind child) (if its-kind == kind then 1 else 0) children
+
+limits: Unit -> List Check
+limits _ =
+  let
+    nodes source = of-blocks (markdown/parse markdown/github source)
+    deepest source = list/foldl (\so-far node -> larger so-far (depth node)) 0 (nodes source)
+    links inner = count "Link" (nodes (string/concat-all ["[a](", string/repeat inner "(", string/repeat inner ")", ")"]))
+    labels size =
+      let label = string/repeat size "a"
+      in count "Link" (nodes (string/concat-all ["[", label, "]\n\n[", label, "]: b"]))
+    repeated = string/concat-all ["[a]: ", string/repeat 50000 "b", "\n\n", string/repeat 100 "[a] "]
+    table = string/concat-all [string/repeat 1000 "|a", "\n", string/repeat 1000 "|-", "\n", string/repeat 1000 "|b\n"]
+  in
+    -- The paragraph and its text are two more.
+    [assert-eq "1,000 quotes" 1002 (deepest (string/concat (string/repeat 1500 ">") "a"))
+    , assert-eq "1,000 lists" 2002 (deepest (string/concat (string/repeat 1500 "- ") "a"))
+    , assert-eq "1,000 levels of emphasis" 1002 (deepest (string/concat-all [string/repeat 3000 "*", "a", string/repeat 3000 "*"]))
+    , assert-eq "32 parentheses in an address" 1 (links 32)
+    , assert-eq "33 parentheses in an address" 0 (links 33)
+    , assert-eq "999 characters in a label" 1 (labels 999)
+    , assert-eq "1,000 characters in a label" 0 (labels 1000)
+    , assert-eq "100,000 bytes from definitions" 2 (count "Link" (nodes repeated))
+    , assert-eq "500,000 added cells" 502000 (count "Cell" (nodes table))
+    ]

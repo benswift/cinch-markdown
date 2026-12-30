@@ -2,9 +2,10 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Check or build a program that uses the library, on the seed and on Stage 3.
+"""Check, build or run a program that uses the library, on the seed and on Stage 3.
 
     tools/build.py check FILE...
+    tools/build.py test FILE...
     tools/build.py build seed|stage3 FILE OUTPUT
 
 Each build gets a folder of its own outside the project, because the seed writes beside the
@@ -26,6 +27,13 @@ ROOT = Path(__file__).resolve().parent.parent
 CINCH = ROOT / ".work/cinch"
 STAGE3 = CINCH / "build/bootstrap/stage3"
 LIBRARY = CINCH / "packages/stdlib"
+# As in upstream's tests of the library: a stack as small as a task's, and nothing leaked. The
+# heap has room for the largest document under CINCH_RC_DEBUG, which reuses no memory.
+SETTINGS = {
+    "CINCH_STACK_SIZE": "8M",
+    "CINCH_HEAP_LIMIT": "2G",
+    "CINCH_LEAK_CHECK": "1",
+}
 PACKAGE = f"""
 schema = 2
 name = "test/program"
@@ -135,14 +143,26 @@ def build(compiler: str, entry: Path, output: Path) -> None:
         shutil.copy(MAKE[compiler]("build", entry.resolve(), Path(name)), output)
 
 
-def check(entries: list[Path]) -> bool:
-    """Check each program on each compiler, several at the same time."""
+def tested(program: Path) -> None:
+    done = subprocess.run(
+        [program], env=os.environ | SETTINGS, capture_output=True, text=True, check=False
+    )
+    if done.returncode != 0:
+        report = [one for one in done.stdout.splitlines() if not one.startswith("ok ")]
+        raise BuildError("\n".join([*report, done.stderr, f"status {done.returncode}"]))
+
+
+def check(entries: list[Path], task: str) -> bool:
+    """Check or test each program on each compiler, several at the same time."""
 
     def trouble(job: tuple[Path, str]) -> str | None:
         entry, compiler = job
         with tempfile.TemporaryDirectory(prefix="cinch-markdown.") as name:
             try:
-                MAKE[compiler]("check", entry.resolve(), Path(name))
+                if task == "test":
+                    tested(MAKE[compiler]("build", entry.resolve(), Path(name)))
+                else:
+                    MAKE[compiler]("check", entry.resolve(), Path(name))
             except BuildError as error:
                 return str(error)
         return None
@@ -158,8 +178,8 @@ def check(entries: list[Path]) -> bool:
 
 def main(arguments: list[str]) -> int:
     match arguments:
-        case ["check", *files] if files:
-            return 0 if check([Path(file) for file in files]) else 1
+        case ["check" | "test" as task, *files] if files:
+            return 0 if check([Path(file) for file in files], task) else 1
         case ["build", compiler, file, output] if compiler in compilers():
             try:
                 build(compiler, Path(file), Path(output))

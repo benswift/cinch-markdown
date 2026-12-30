@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from build import ROOT, BuildError, build, compilers
+from build import ROOT, SETTINGS, BuildError, build, compilers
 
 DATA = ROOT / ".work/data"
 PASSING = ROOT / "tests/passing.txt"
@@ -43,13 +43,6 @@ DEEPER = {
     "nested block quotes",
     "empty lines in deeply nested lists",
     "empty lines in deeply nested lists in blockquote",
-}
-# As in upstream's tests of the library: a stack as small as a task's, and nothing leaked. The
-# heap has room for the largest document under CINCH_RC_DEBUG, which reuses no memory.
-SETTINGS = {
-    "CINCH_STACK_SIZE": "8M",
-    "CINCH_HEAP_LIMIT": "2G",
-    "CINCH_LEAK_CHECK": "1",
 }
 # How many programs run at once. More would make the times of pathological input unreliable.
 WORKERS = 6

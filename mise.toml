@@ -13,8 +13,16 @@ description = "Fetch and build the compiler, and fetch the specs and cmark's tes
 run = "sh tools/setup.sh"
 
 [tasks.test]
-description = "Run the specs' examples and cmark's pathological input on both compilers"
+description = "Run every test on both compilers"
+depends = ["test:*"]
+
+[tasks."test:examples"]
+description = "Run the specs' examples and cmark's pathological input"
 run = "uv run tools/examples.py"
+
+[tasks."test:library"]
+description = "Test what the specs have no examples of"
+run = "uv run tools/build.py test tests/library.cinch"
 
 [tasks.fmt]
 description = "Format the Cinch code"
@@ -26,5 +34,5 @@ run = [
   "shellcheck tools/*.sh",
   "uvx ruff check tools",
   ".work/cinch/build/bootstrap/stage3/cinch fmt --check src tests",
-  "uv run tools/build.py check tests/render.cinch",
+  "uv run tools/build.py check tests/*.cinch",
 ]
