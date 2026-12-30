@@ -35,8 +35,10 @@ data Shown
   | Usual: Shown
   -- | This HTML, whatever is in the node
   | Instead: String -> Shown
+  -- | What's in the node, with these tags in place of the usual ones
+  | Tagged: (open: String) -> (close: String) -> Shown
   -- | The usual HTML between two others
-  | Around: String -> String -> Shown
+  | Around: (before: String) -> (after: String) -> Shown
 
 -- | The usual HTML for everything.
 usual: Trust -> Renderer
@@ -71,6 +73,8 @@ flow how tight fresh lead blocks out = case blocks of
         _ -> flow how tight True "" rest (one how lead block (on-new-line fresh out))
       Instead "" -> flow how tight fresh lead rest out
       Instead html -> flow how tight True "" rest (push-line (push (on-new-line fresh out) lead) html)
+      Tagged open close ->
+        flow how tight True "" rest (push-line (inside how lead block (push (on-new-line fresh out) open)) close)
       Around before after ->
         flow how tight True "" rest (push-line (one how lead block (push (on-new-line fresh out) before)) after)
 
@@ -78,35 +82,52 @@ on-new-line: (fresh: Bool) -> Output %1 -> Output
 on-new-line fresh out = if fresh then out else push out "\n"
 
 one: Renderer -> (lead: String) -> Block -> Output %1 -> Output
-one how lead block out = case block of
-  Paragraph _ children -> push (inlines how children (push-all out ["<p>", lead])) "</p>\n"
-  Heading _ level children ->
+one how lead block out =
+  let (open, close) = tags how.trust block
+  in push (inside how lead block (push-all out open)) close
+
+-- | The usual tags of a block.
+tags: Trust -> Block -> (List String, String)
+tags trust block = case block of
+  Paragraph _ _ -> (["<p>"], "</p>\n")
+  Heading _ level _ ->
     let name = show level
-    in push-all (inlines how children (push-all out ["<h", name, ">"])) ["</h", name, ">\n"]
-  ThematicBreak _ -> push out "<hr />\n"
-  BlockQuote _ children -> push (flow how False True "" children (push out "<blockquote>\n")) "</blockquote>\n"
-  BulletList _ tight items -> push (list-items how tight items (push out "<ul>\n")) "</ul>\n"
-  OrderedList _ start tight items ->
-    let tag = if start == 1 then ["<ol>\n"] else ["<ol start=\"", show start, "\">\n"]
-    in push (list-items how tight items (push-all out tag)) "</ol>\n"
-  Code _ info value ->
-    let
-      tag = case language info of
-        "" -> ["<pre><code>"]
-        name | string/has-prefix "language-" name -> ["<pre><code class=\"", escape name, "\">"]
-        name -> ["<pre><code class=\"language-", escape name, "\">"]
-    in push (push (push-all out tag) (escape value)) "</code></pre>\n"
-  Html _ value -> case how.trust of
-    Untrusted -> push-all out ["<p>", escape value, "</p>\n"]
-    Filtered -> push out (filtered value)
-    Trusted -> push out value
-  Table _ columns (Row { span = _, cells }) others ->
-    let head = push (row how "th" columns cells (push out "<table>\n<thead>\n")) "</thead>\n"
-    in push (if list/is-empty others then head else push (rows how columns others (push head "<tbody>\n")) "</tbody>\n") "</table>\n"
-  -- These show nothing where they are.
-  Definition _ _ _ _ -> out
-  FootnoteDefinition _ _ _ -> out
-  FrontMatter _ _ _ -> out
+    in (["<h", name, ">"], string/concat-all ["</h", name, ">\n"])
+  ThematicBreak _ -> ([], "<hr />\n")
+  BlockQuote _ _ -> (["<blockquote>\n"], "</blockquote>\n")
+  BulletList _ _ _ -> (["<ul>\n"], "</ul>\n")
+  OrderedList _ start _ _ -> (if start == 1 then ["<ol>\n"] else ["<ol start=\"", show start, "\">\n"], "</ol>\n")
+  Code _ info _ -> (code-tag (language info), "</code></pre>\n")
+  Html _ _ -> case trust of
+    Untrusted -> (["<p>"], "</p>\n")
+    _ -> ([], "")
+  Table _ _ _ _ -> (["<table>\n"], "</table>\n")
+  _ -> ([], "")
+
+code-tag: (name: String) -> List String
+code-tag name = case name of
+  "" -> ["<pre><code>"]
+  _ | string/has-prefix "language-" name -> ["<pre><code class=\"", escape name, "\">"]
+  _ -> ["<pre><code class=\"language-", escape name, "\">"]
+
+-- | What's in a block.
+inside: Renderer -> (lead: String) -> Block -> Output %1 -> Output
+inside how lead block out = case block of
+  Paragraph _ children -> inlines how children (push out lead)
+  Heading _ _ children -> inlines how children out
+  BlockQuote _ children -> flow how False True "" children out
+  BulletList _ tight items -> list-items how tight items out
+  OrderedList _ _ tight items -> list-items how tight items out
+  Code _ _ value -> push out (escape value)
+  Html _ value -> push out (raw how.trust value)
+  Table _ columns header others -> table how columns header others out
+  _ -> out
+
+raw: Trust -> (value: String) -> String
+raw trust value = case trust of
+  Untrusted -> escape value
+  Filtered -> filtered value
+  Trusted -> value
 
 list-items: Renderer -> (tight: Bool) -> List Item -> Output %1 -> Output
 list-items how tight items out = case items of
@@ -120,13 +141,17 @@ box checked = case checked of
   Some True -> "<input type=\"checkbox\" checked=\"\" disabled=\"\" /> "
   Some False -> "<input type=\"checkbox\" disabled=\"\" /> "
 
-rows: Renderer -> List Align -> List Row -> Output %1 -> Output
-rows how columns others out = case others of
-  [] -> out
-  Row { span = _, cells } : rest -> rows how columns rest (row how "td" columns cells out)
+table: Renderer -> List Align -> (header: Row) -> List Row -> Output %1 -> Output
+table how columns header others out =
+  let head = push (rows how "th" columns [header] (push out "<thead>\n")) "</thead>\n"
+  in if list/is-empty others then head
+     else push (rows how "td" columns others (push head "<tbody>\n")) "</tbody>\n"
 
-row: Renderer -> (tag: String) -> List Align -> List Cell -> Output %1 -> Output
-row how tag columns cells out = push (in-columns how tag columns cells (push out "<tr>\n")) "</tr>\n"
+rows: Renderer -> (tag: String) -> List Align -> List Row -> Output %1 -> Output
+rows how tag columns others out = case others of
+  [] -> out
+  Row { span = _, cells } : rest ->
+    rows how tag columns rest (push (in-columns how tag columns cells (push out "<tr>\n")) "</tr>\n")
 
 in-columns: Renderer -> (tag: String) -> List Align -> List Cell -> Output %1 -> Output
 in-columns how tag columns cells out = case cells of
@@ -151,29 +176,41 @@ inlines how children out = case children of
   child : rest -> case how.inline child of
     Usual -> inlines how rest (inline how child out)
     Instead html -> inlines how rest (push out html)
+    Tagged open close -> inlines how rest (push (inside-inline how child (push out open)) close)
     Around before after -> inlines how rest (push (inline how child (push out before)) after)
 
 inline: Renderer -> Inline -> Output %1 -> Output
 inline how child out = case child of
   Text _ value -> push out (escape value)
-  Emphasis _ children -> push (inlines how children (push out "<em>")) "</em>"
-  Strong _ children -> push (inlines how children (push out "<strong>")) "</strong>"
-  Delete _ children -> push (inlines how children (push out "<del>")) "</del>"
-  InlineCode _ value -> push-all out ["<code>", escape value, "</code>"]
-  Break _ -> push out "<br />\n"
-  Link _ url title children ->
-    if can-show how.trust url then
-      push (inlines how children (push-all out ["<a href=\"", address url, "\"", title-attribute title, ">"])) "</a>"
-    else inlines how children out
-  Image _ url title children ->
-    let text = escape (plain-text children)
-    in if can-show how.trust url then
-         push-all out ["<img src=\"", address url, "\" alt=\"", text, "\"", title-attribute title, " />"]
-       else push out text
-  InlineHtml _ value -> case how.trust of
-    Untrusted -> push out (escape value)
-    Filtered -> push out (filtered value)
-    Trusted -> push out value
+  _ ->
+    let (open, close) = inline-tags how.trust child
+    in push (inside-inline how child (push-all out open)) close
+
+-- | The usual tags of an inline. The text of an image goes into an attribute of its tag.
+inline-tags: Trust -> Inline -> (List String, String)
+inline-tags trust child = case child of
+  Emphasis _ _ -> (["<em>"], "</em>")
+  Strong _ _ -> (["<strong>"], "</strong>")
+  Delete _ _ -> (["<del>"], "</del>")
+  InlineCode _ _ -> (["<code>"], "</code>")
+  Break _ -> ([], "<br />\n")
+  Link _ url title _ | can-show trust url -> (["<a href=\"", address url, "\"", title-attribute title, ">"], "</a>")
+  Image _ url title _ | can-show trust url ->
+    (["<img src=\"", address url, "\" alt=\""], string/concat-all ["\"", title-attribute title, " />"])
+  _ -> ([], "")
+
+-- | What's in an inline.
+inside-inline: Renderer -> Inline -> Output %1 -> Output
+inside-inline how child out = case child of
+  Text _ value -> push out (escape value)
+  Emphasis _ children -> inlines how children out
+  Strong _ children -> inlines how children out
+  Delete _ children -> inlines how children out
+  InlineCode _ value -> push out (escape value)
+  Break _ -> out
+  Link _ _ _ children -> inlines how children out
+  Image _ _ _ children -> push out (escape (plain-text children))
+  InlineHtml _ value -> push out (raw how.trust value)
   FootnoteReference _ label -> refer label out
 
 title-attribute: Option String -> String
@@ -242,11 +279,16 @@ in-order how contents out = case contents of
   one-of : rest -> in-order how rest (case one-of.shown of
     Usual -> footnote one-of out
     Instead html -> push-line out html
+    Tagged open close -> push-line (in-footnote one-of (push out open)) close
     Around before after -> push-line (footnote one-of (push out before)) after)
 
 footnote: Content -> Output %1 -> Output
 footnote found out =
-  let
-    label = found.note.label
-    start = push-all out ["<li id=\"fn-", address label, "\">\n", found.html, if found.open then " " else ""]
-  in push (back-links label start) (if found.open then "</p>\n</li>\n" else "\n</li>\n")
+  let start = push-all out ["<li id=\"fn-", address found.note.label, "\">\n"]
+  in push (in-footnote found start) "</li>\n"
+
+-- | What's in a footnote, and the links back to the text. They go into the last paragraph.
+in-footnote: Content -> Output %1 -> Output
+in-footnote found out =
+  let start = push-all out [found.html, if found.open then " " else ""]
+  in push (back-links found.note.label start) (if found.open then "</p>\n" else "\n")
