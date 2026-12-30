@@ -278,8 +278,11 @@ in-turn how waiting out done = case waiting of
           _ -> []
       in case content how children (Output { html = sb-new (), notes, count, waiting = later }) of
         (open, Output { html = written, notes = known, count = numbered, waiting = more }) ->
-          let finished = Content { note, shown, html = sb-finish written, open }
-          in in-turn how rest (Output { html, notes = known, count = numbered, waiting = more }) (finished : done)
+          let
+            finished = Content { note, shown, html = sb-finish written, open }
+            -- workaround: record-in-tail-call
+            next = Output { html, notes = known, count = numbered, waiting = more }
+          in in-turn how rest next (finished : done)
 
 content: Renderer -> List Block -> Output %1 -> (Bool, Output)
 content how blocks out = case blocks of

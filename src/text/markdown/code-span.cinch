@@ -32,7 +32,9 @@ runs bytes end at found =
     let
       start = skip-until bytes 96 end at
       next = skip-run bytes 96 end start
-    in if at < next && start < next then runs bytes end next (Seen { start, size = next - start } : found) else found
+      -- workaround: record-in-tail-call
+      run = Seen { start, size = nat/saturating-sub next start }
+    in if at < next && start < next then runs bytes end next (run : found) else found
   else found
 
 data Seen = { start: Nat, size: Nat }

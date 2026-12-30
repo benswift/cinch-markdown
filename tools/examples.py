@@ -9,6 +9,9 @@
 It builds tests/render.cinch with both compilers and compares their output with the expected
 HTML, byte for byte. tests/passing.txt lists what has to pass. --record adds what passes now to
 that list, and --show prints one example with what each compiler makes of it.
+
+Each example is also repeated in a long document. That has no expected HTML, but it has to
+finish, and both compilers have to give the same.
 """
 
 import argparse
@@ -44,8 +47,11 @@ DEEPER = {
     "empty lines in deeply nested lists",
     "empty lines in deeply nested lists in blockquote",
 }
+# How long the documents are that repeat an example. A loop that uses stack for each step runs out
+# of it at this size.
+LONG = 200_000
 # How many programs run at once. More would make the times of pathological input unreliable.
-WORKERS = 6
+WORKERS = min(6, os.cpu_count() or 1)
 
 
 @dataclass(frozen=True)
@@ -187,6 +193,51 @@ def passes(example: Example, html: str) -> bool:
     return html == example.html or (example.html == ANYTHING and html.startswith("<"))
 
 
+def long_documents(everything: list[Suite]) -> dict[str, str]:
+    """Each example again and again, and one document with many labels, by what they repeat."""
+    found = {
+        one.markdown: f"{suite.name} {one.number}"
+        for suite in everything
+        for one in suite.examples
+        if one.markdown.strip()
+    }
+    documents = {
+        name: text * (LONG // len(text.encode()) + 1) for text, name in found.items()
+    }
+    labels = range(60_000)
+    uses = "".join(f"[^{n}] " for n in labels)
+    documents["footnotes"] = uses + "".join(f"\n\n[^{n}]: note" for n in labels)
+    return documents
+
+
+def finished(programs: dict[str, Path], everything: list[Suite]) -> bool:
+    """Render the long documents, and say which ones don't finish or differ."""
+    documents = long_documents(everything)
+
+    def attempt(job: tuple[str, str]) -> str | int:
+        compiler, name = job
+        long = Example(1, name, 0, documents[name], "", GITHUB)
+        html = render(programs[compiler], [long], SECONDS)
+        return html if isinstance(html, str) else hash(html[0])
+
+    jobs = [(compiler, name) for compiler in programs for name in documents]
+    with ThreadPoolExecutor(WORKERS) as pool:
+        outcomes = dict(zip(jobs, pool.map(attempt, jobs), strict=True))
+    for compiler in programs:
+        passed = sum(isinstance(outcomes[compiler, name], int) for name in documents)
+        print(f"{compiler:7}{'repeated':20}{passed:4} of {len(documents)}")
+    wrong = {
+        name: said
+        for name in documents
+        if len(said := {outcomes[compiler, name] for compiler in programs}) > 1
+        or any(isinstance(one, str) for one in said)
+    }
+    for name, said in wrong.items():
+        errors = [one for one in said if isinstance(one, str)]
+        print(f"FAILED, {name} repeated:", *(errors or ["the compilers differ"]))
+    return not wrong
+
+
 def listed() -> dict[str, set[str]]:
     lines = PASSING.read_text().splitlines() if PASSING.exists() else []
     pairs = (line.split(": ", 1) for line in lines if ": " in line)
@@ -295,11 +346,12 @@ def main() -> int:
             )
             passing[name] = passing.get(name, passed) & passed
 
+    fine = finished(programs, everything) and not differences
     if differences:
         print("The compilers differ on:", ", ".join(differences))
     if options.record:
         record(passing)
-        return 1 if differences else 0
+        return 0 if fine else 1
     before = listed()
     lost = [
         f"{name} {one}"
@@ -311,7 +363,7 @@ def main() -> int:
         print(f"{new} more pass than tests/passing.txt lists. Run with --record.")
     if lost:
         print("FAILED, and tests/passing.txt lists them:", ", ".join(lost))
-    return 1 if lost or differences else 0
+    return 0 if fine and not lost else 1
 
 
 if __name__ == "__main__":
