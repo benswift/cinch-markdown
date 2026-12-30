@@ -34,6 +34,7 @@ cases =
   , Case "footnotes" footnotes
   , Case "plain text" plain-text
   , Case "limits" limits
+  , Case "long texts" long-texts
   ]
 
 -- | Compare the HTML of some documents that nobody trusts.
@@ -392,4 +393,19 @@ limits _ =
     , assert-eq "1,000 characters in a label" 0 (labels 1000)
     , assert-eq "100,000 bytes from definitions" 2 (count "Link" (nodes repeated))
     , assert-eq "500,000 added cells" 502000 (count "Cell" (nodes table))
+    ]
+
+-- | These have to work with the stack of a task. The long documents in tools/examples.py test
+-- the rest of the library in the same way.
+long-texts: Unit -> List Check
+long-texts _ =
+  let
+    source = string/repeat 100000 "*a*\n"
+    end = markdown/point (markdown/lines source) (string/byte-length source)
+    text = case markdown/parse markdown/github source of
+      [markdown/Paragraph _ children] -> markdown/plain-text children
+      _ -> ""
+  in
+    [assert-eq "the last of 100,000 lines" 100001 end.line
+    , assert-eq "the text of 100,000 lines" 199999 (string/byte-length text)
     ]
