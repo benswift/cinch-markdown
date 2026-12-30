@@ -1,0 +1,197 @@
+-- | HTML for the tree of a document.
+
+#![deny(undeclared-diverges)]
+
+import data/char as char
+import data/list as list
+import data/machine
+import data/nat as nat
+import data/string (Builder, sb-finish, sb-new, sb-push-line, sb-push-str)
+import data/string as string
+import text/show
+
+import text/markdown/scan (is-space, is-word, letter)
+import text/markdown/tree
+
+export Renderer (..), Trust (..), Shown (..), usual, render, language
+
+-- | How to show a document. `block` and `inline` can give their own HTML for a node.
+data Renderer = { trust: Trust, block: Block -> Shown, inline: Inline -> Shown }
+
+-- | What to do with HTML in a document, and with links that can run code.
+data Trust
+  -- | HTML shows as text. Links go to `http`, `https`, `mailto` or a relative address, and
+  -- others show without the link.
+  | Untrusted: Trust
+  | Trusted: Trust
+
+data Shown
+  -- | What the CommonMark spec has for the node
+  | Usual: Shown
+  -- | This HTML, whatever is in the node
+  | Instead: String -> Shown
+  -- | The usual HTML between two others
+  | Around: String -> String -> Shown
+
+-- | The usual HTML for everything.
+usual: Trust -> Renderer
+usual trust = Renderer { trust, block = \_ -> Usual, inline = \_ -> Usual }
+
+-- | The HTML of blocks.
+render: Renderer -> List Block -> String
+render how blocks = sb-finish (flow how False True blocks (sb-new ()))
+
+-- | Blocks after each other. In a tight list, a paragraph is only its text. `fresh` means that
+-- the output is at the start of a line.
+flow: Renderer -> (tight: Bool) -> (fresh: Bool) -> List Block -> Builder %1 -> Builder
+flow how tight fresh blocks out = case blocks of
+  [] -> out
+  block : rest -> case how.block block of
+    Usual -> case block of
+      Paragraph _ children | tight -> flow how tight False rest (inlines how children out)
+      Definition _ _ _ _ -> flow how tight fresh rest out
+      _ -> flow how tight True rest (one how block (on-new-line fresh out))
+    Instead "" -> flow how tight fresh rest out
+    Instead html -> flow how tight True rest (sb-push-line (on-new-line fresh out) html)
+    Around before after ->
+      flow how tight True rest (sb-push-line (one how block (push (on-new-line fresh out) before)) after)
+
+on-new-line: (fresh: Bool) -> Builder %1 -> Builder
+on-new-line fresh out = if fresh then out else push out "\n"
+
+one: Renderer -> Block -> Builder %1 -> Builder
+one how block out = case block of
+  Paragraph _ children -> push (inlines how children (push out "<p>")) "</p>\n"
+  Heading _ level children ->
+    let name = show level
+    in push (inlines how children (push out (string/concat-all ["<h", name, ">"]))) (string/concat-all ["</h", name, ">\n"])
+  ThematicBreak _ -> push out "<hr />\n"
+  BlockQuote _ children -> push (flow how False True children (push out "<blockquote>\n")) "</blockquote>\n"
+  BulletList _ tight items -> push (list-items how tight items (push out "<ul>\n")) "</ul>\n"
+  OrderedList _ start tight items ->
+    let tag = if start == 1 then "<ol>\n" else string/concat-all ["<ol start=\"", show start, "\">\n"]
+    in push (list-items how tight items (push out tag)) "</ol>\n"
+  Code _ info value ->
+    let
+      tag = case language info of
+        "" -> "<pre><code>"
+        name | string/has-prefix "language-" name -> string/concat-all ["<pre><code class=\"", escape name, "\">"]
+        name -> string/concat-all ["<pre><code class=\"language-", escape name, "\">"]
+    in push (push (push out tag) (escape value)) "</code></pre>\n"
+  Html _ value -> case how.trust of
+    Trusted -> push out value
+    Untrusted -> push out (string/concat-all ["<p>", escape value, "</p>\n"])
+  Definition _ _ _ _ -> out
+
+push: Builder %1 -> String -> Builder
+push out text = sb-push-str out text
+
+list-items: Renderer -> (tight: Bool) -> List Item -> Builder %1 -> Builder
+list-items how tight items out = case items of
+  [] -> out
+  Item { span = _, children } : rest ->
+    list-items how tight rest (push (flow how tight False children (push out "<li>")) "</li>\n")
+
+inlines: Renderer -> List Inline -> Builder %1 -> Builder
+inlines how children out = case children of
+  [] -> out
+  child : rest -> case how.inline child of
+    Usual -> inlines how rest (inline how child out)
+    Instead html -> inlines how rest (push out html)
+    Around before after -> inlines how rest (push (inline how child (push out before)) after)
+
+inline: Renderer -> Inline -> Builder %1 -> Builder
+inline how child out = case child of
+  Text _ value -> push out (escape value)
+  Emphasis _ children -> push (inlines how children (push out "<em>")) "</em>"
+  Strong _ children -> push (inlines how children (push out "<strong>")) "</strong>"
+  InlineCode _ value -> push out (string/concat-all ["<code>", escape value, "</code>"])
+  Break _ -> push out "<br />\n"
+  Link _ url title children ->
+    if can-show how.trust url then
+      let tag = string/concat-all ["<a href=\"", address url, "\"", title-attribute title, ">"]
+      in push (inlines how children (push out tag)) "</a>"
+    else inlines how children out
+  Image _ url title children ->
+    let
+      text = escape (plain-text children)
+      tag = string/concat-all ["<img src=\"", address url, "\" alt=\"", text, "\"", title-attribute title, " />"]
+    in push out (if can-show how.trust url then tag else text)
+  InlineHtml _ value -> case how.trust of
+    Trusted -> push out value
+    Untrusted -> push out (escape value)
+
+title-attribute: Option String -> String
+title-attribute title = case title of
+  Some text -> string/concat-all [" title=\"", escape text, "\""]
+  None -> ""
+
+-- | The first word after the fence of a code block, which is often the name of a language.
+language: (info: String) -> String
+language info = string/slice-bytes info 0 (word-end info (string/byte-length info) 0)
+
+word-end: String -> (size: Nat) -> (at: Nat) -> Nat
+word-end text size at =
+  if at < size then (if is-space (letter text at) then at else word-end text size (at + 1)) else at
+
+-- | A text with the characters escaped that mean something in HTML.
+escape: String -> String
+escape text = replaced escaped-byte text
+
+escaped-byte: U8 -> String
+escaped-byte b = case b of
+  34 -> "&quot;"
+  38 -> "&amp;"
+  60 -> "&lt;"
+  62 -> "&gt;"
+  _ -> ""
+
+-- | An address for an attribute. Characters that a URL can't have are percent-encoded.
+address: String -> String
+address url = replaced address-byte url
+
+address-byte: U8 -> String
+address-byte b =
+  if is-word b then ""
+  else if b == 38 then "&amp;"
+  else if list/elem b [33, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 58, 59, 61, 63, 64, 95, 126] then ""
+  else
+    let
+      digits = "0123456789ABCDEF"
+      code = u32-to-nat (u8-to-u32 b)
+    in string/concat-all ["%", string/slice-bytes digits (code / 16) (code / 16 + 1), string/slice-bytes digits (code % 16) (code % 16 + 1)]
+
+-- | A text with something else in place of each byte that `other` has a text for.
+replaced: (U8 -> String) -> String -> String
+replaced other text = case parts other text (string/byte-length text) 0 0 [] of
+  [] -> text
+  found -> string/concat-all (list/reverse found)
+
+parts: (U8 -> String) -> String -> (size: Nat) -> (start: Nat) -> (at: Nat) -> List String -> List String
+parts other text size start at done =
+  if at < size then case other (letter text at) of
+    "" -> parts other text size start (at + 1) done
+    new -> parts other text size (at + 1) (at + 1) (new : string/slice-bytes text start at : done)
+  else if list/is-empty done then [] else string/slice-bytes text start size : done
+
+can-show: Trust -> (url: String) -> Bool
+can-show trust url = case trust of
+  Trusted -> True
+  Untrusted -> case scheme-end url (string/byte-length url) 0 of
+    None -> True
+    Some end -> list/elem (lowered (string/slice-bytes url 0 end)) ["http", "https", "mailto"]
+
+-- | Where the colon after a scheme is. A relative address has none before its first `/`, `?`
+-- or `#`.
+scheme-end: String -> (size: Nat) -> (at: Nat) -> Option Nat
+scheme-end url size at =
+  if at < size then case letter url at of
+    58 -> Some at
+    47 -> None
+    63 -> None
+    35 -> None
+    _ -> scheme-end url size (at + 1)
+  else None
+
+lowered: String -> String
+lowered text = string/pack (list/map char/to-lower-ascii (string/unpack text))

@@ -1,13 +1,31 @@
--- | Markdown, as CommonMark 0.31.2 defines it, with GitHub's extensions.
+-- | Markdown, as CommonMark 0.31.2 defines it.
+--
+-- `parse` makes a tree of a document, with the place of each node in the text. `render` makes
+-- HTML of the tree, and `to-html` does both.
 
-import data/string as string
-import text/html (escape)
-import text/scan (string-strip)
+#![deny(undeclared-diverges)]
 
-export to-html
+import data/bytes as bytes
 
--- | The HTML of a document. There's no parser yet, so the whole text is one paragraph.
+import text/markdown/block (document)
+import text/markdown/draft (finish)
+import text/markdown/html
+import text/markdown/source as source
+import text/markdown/tree
+
+export module text/markdown/html
+export module text/markdown/tree
+export parse, to-html
+
+-- | The blocks of a document.
+parse: String -> List Block
+parse text =
+  let
+    source = source/new text
+    (blocks, references) = document source
+    size = bytes/len source.bytes
+  in finish references (if size < 100000 then 100000 else size) blocks
+
+-- | The HTML of a document that anyone can have written. HTML in it shows as text.
 to-html: String -> String
-to-html source = case string-strip source of
-  "" -> ""
-  text -> string/concat-all ["<p>", escape text, "</p>\n"]
+to-html text = render (usual Untrusted) (parse text)

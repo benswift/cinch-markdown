@@ -1,0 +1,599 @@
+-- | The blocks of a document, which are found line by line.
+
+#![deny(undeclared-diverges)]
+
+import data/bytes as bytes
+import data/list as list
+import data/machine
+import data/nat as nat
+import data/option as option
+import data/string as string
+
+import text/markdown/draft (Block, Item, span-of)
+import text/markdown/draft as draft
+import text/markdown/html-block (Ending)
+import text/markdown/html-block as html-block
+import text/markdown/reference (References)
+import text/markdown/reference as reference
+import text/markdown/scan (
+  before-gaps, before-run, digit, has-byte, is-digit, is-gap, skip-digits, skip-gaps, skip-run,
+  unescaped
+)
+import text/markdown/source (
+  Content, Literal, Part, Piece, Source, after-ending, byte, line-limit, span-in
+)
+import text/markdown/source as source
+import text/markdown/tree (Span)
+import text/markdown/tree as tree
+
+export document
+
+-- | How many containers can be inside each other. The marker of one more is text.
+max-depth: Nat
+max-depth = 1000
+
+-- | The blocks of a document, and what its links can refer to.
+document: Source -> (List Block, References)
+document text =
+  let
+    start = State
+      { here = Frame { kind = Root, start = 0, done = [] }
+      , around = []
+      , depth = 0
+      , leaf = NoLeaf
+      , outer = Some Anything
+      , last = 0
+      , references = reference/none
+      }
+    last = through text (bytes/len text.bytes) (source/start-of text) start
+    end = close-leaf text (close-frames text last.depth last)
+  in (list/reverse end.here.done, end.references)
+
+-- | What has been read so far. `here` is the innermost open container, and `around` has the
+-- others, up to the document itself. `leaf` is the open block in `here` that isn't a container.
+data State =
+  { here: Frame
+  , around: List Frame
+  , depth: Nat
+  , leaf: Leaf
+  -- | What the next line has to match, or `None` if the containers have changed
+  , outer: Option Outer
+  -- | The end of the last line, without the white space there
+  , last: Nat
+  , references: References
+  }
+
+-- | An open container. `done` has its finished blocks, last one first. In a list, they're the
+-- blocks of the open item, and `start` is where that starts.
+data Frame = { kind: Kind, start: Nat, done: List Block }
+
+data Kind
+  | Root: Kind
+  | Quote: Kind
+  | InList: Listing -> Kind
+
+-- | An open list. Lines need an indentation of `needs` columns to be in its open item. `after`
+-- is where the marker of the item ends. An item without any text ends at a blank line, and then
+-- the list goes on without an `open` one.
+data Listing =
+  { start: Nat, marker: Marker, needs: Nat, after: Nat, open: Bool, items: List Item }
+
+data Marker
+  | Bullet: U8 -> Marker
+  | Number: (value: Nat) -> (mark: U8) -> Marker
+
+data Leaf
+  | NoLeaf: Leaf
+  | Text: List Piece -> Leaf
+  | Fenced: Fence -> Leaf
+  | Indented: Raw -> Leaf
+  | Markup: Ending -> Raw -> Leaf
+
+-- | An open block of code between fences.
+data Fence =
+  { start: Nat, mark: U8, size: Nat, indent: Nat, info: String, lines: List Piece }
+
+-- | An open block with its lines as they are. Blank lines at the end aren't part of it.
+data Raw = { start: Nat, end: Nat, lines: List Piece, blanks: List Piece }
+
+-- | What a line has to match to be in the open containers, from the outermost one. `behind`
+-- counts a container and the ones inside of it, which the line isn't in if it doesn't match.
+data Outer
+  | Anything: Outer
+  | AfterMark: (behind: Nat) -> Outer -> Outer
+  -- | `all` is the space for this container and the ones inside, unless one of them is a quote.
+  | AfterSpace: (behind: Nat) -> (columns: Nat) -> (all: Option Nat) -> Outer -> Outer
+  | BlankOnly: Outer
+
+outer-of: State -> Outer
+outer-of state = list/foldl around-inner (around-inner Anything state.here) state.around
+
+around-inner: Outer -> Frame -> Outer
+around-inner inner frame = case frame.kind of
+  Root -> inner
+  Quote -> AfterMark (behind-of inner + 1) inner
+  InList listing ->
+    if listing.open then
+      AfterSpace (behind-of inner + 1) listing.needs (option/map (\all -> all + listing.needs) (space-of inner)) inner
+    else BlankOnly
+
+behind-of: Outer -> Nat
+behind-of outer = case outer of
+  Anything -> 0
+  AfterMark behind _ -> behind
+  AfterSpace behind _ _ _ -> behind
+  BlankOnly -> 1
+
+space-of: Outer -> Option Nat
+space-of outer = case outer of
+  Anything -> Some 0
+  AfterMark _ _ -> None
+  AfterSpace _ _ all _ -> all
+  BlankOnly -> Some 0
+
+-- | A line of the text. `limit` is where its line ending is, and `next` is after that.
+data Line = { text: Source, start: Nat, limit: Nat, next: Nat }
+
+-- | A place in a line. `column` is where it shows, with a tab stop every four columns. A marker
+-- can take part of a tab, and the place is `in-tab` then. `first` is the first byte from there
+-- that isn't a space or a tab.
+data Cursor = { at: Nat, column: Nat, in-tab: Bool, first: Nat, first-column: Nat }
+
+cursor-at: Line -> (at: Nat) -> (column: Nat) -> Cursor
+cursor-at line at column = case after-space line.text.bytes line.limit at column of
+  (first, first-column) -> Cursor { at, column, in-tab = False, first, first-column }
+
+after-space: Bytes -> (limit: Nat) -> (at: Nat) -> (column: Nat) -> (Nat, Nat)
+after-space bytes limit at column =
+  if at < limit then case byte bytes at of
+    32 -> after-space bytes limit (at + 1) (column + 1)
+    9 -> after-space bytes limit (at + 1) ((column / 4 + 1) * 4)
+    _ -> (at, column)
+  else (at, column)
+
+indent-of: Cursor -> Nat
+indent-of cursor = nat/saturating-sub cursor.first-column cursor.column
+
+is-blank: Line -> Cursor -> Bool
+is-blank line cursor = line.limit <= cursor.first
+
+-- | Move over some columns of white space, or over all of it if there's less.
+advance: Line -> (columns: Nat) -> Cursor -> Cursor
+advance line columns cursor =
+  if 0 < columns then
+    if cursor.at < cursor.first then
+      let
+        column = cursor.column + 1
+        in-tab = byte line.text.bytes cursor.at == 9 && column % 4 /= 0
+        at = if in-tab then cursor.at else cursor.at + 1
+      in advance line (columns - 1) (Cursor { ..cursor, at, column, in-tab })
+    else cursor
+  else cursor
+
+-- | Move over the marker of a quote, and one column of space.
+after-quote: Line -> Cursor -> Cursor
+after-quote line cursor = advance line 1 (cursor-at line (cursor.first + 1) (cursor.first-column + 1))
+
+through: Source -> (end: Nat) -> (at: Nat) -> State -> State
+through text end at state =
+  if at < end then
+    let
+      limit = line-limit text.bytes end at
+      next = after-ending text.bytes limit
+      -- workaround: record-in-tail-call
+      line = Line { text, start = at, limit, next }
+    in if at < next then through text end next (with-line line state) else state
+  else state
+
+with-line: Line -> State -> State
+with-line line state =
+  let
+    outer = case state.outer of
+      Some known -> known
+      None -> outer-of state
+    (behind, cursor) = matched line outer (cursor-at line line.start 0)
+    known = State { ..state, outer = Some outer }
+    read = if behind == 0 then inside line cursor known else beside line behind cursor known
+  in State { ..read, last = before-gaps line.text.bytes line.start line.limit }
+
+-- | How many of the containers a line isn't in, and the place after what it matches of the
+-- others.
+matched: Line -> Outer -> Cursor -> (Nat, Cursor)
+matched line outer cursor = case outer of
+  Anything -> (0, cursor)
+  AfterMark behind inner ->
+    if indent-of cursor < 4 && byte line.text.bytes cursor.first == 62 then
+      matched line inner (after-quote line cursor)
+    else (behind, cursor)
+  AfterSpace behind columns all inner ->
+    if columns <= indent-of cursor then matched line inner (advance line columns cursor)
+    else if is-blank line cursor then case all of
+      Some space -> (0, advance line space cursor)
+      None -> matched line inner (advance line columns cursor)
+    else (behind, cursor)
+  BlankOnly -> (if is-blank line cursor then 0 else 1, cursor)
+
+-- | Read a line that's in all of the open containers.
+inside: Line -> Cursor -> State -> State
+inside line cursor state = case state.leaf of
+  Fenced fence ->
+    if ends-fence line cursor fence then close-leaf line.text (State { ..state, last = end-of line })
+    else
+      let lines = with-rest line (advance line fence.indent cursor) fence.lines
+      in State { ..state, leaf = Fenced (Fence { ..fence, lines }) }
+  Markup ending raw -> with-markup line cursor ending raw state
+  Indented raw ->
+    if is-blank line cursor || 4 <= indent-of cursor then
+      State { ..state, leaf = Indented (with-raw line (advance line 4 cursor) raw) }
+    else beside line 0 cursor state
+  _ -> beside line 0 cursor state
+
+with-markup: Line -> Cursor -> Ending -> Raw -> State -> State
+with-markup line cursor ending raw state = case ending of
+  html-block/BeforeBlank | is-blank line cursor -> close-leaf line.text state
+  _ ->
+    let added = State { ..state, leaf = Markup ending (with-raw line cursor raw) }
+    in if html-block/ends-at line.text.bytes line.limit cursor.first ending then
+         close-leaf line.text (State { ..added, last = end-of line })
+       else added
+
+-- | Read a line that starts something new, goes on with a paragraph or is blank. It isn't in
+-- the innermost `behind` containers.
+beside: Line -> (behind: Nat) -> Cursor -> State -> State
+beside line behind cursor state =
+  if is-blank line cursor then end-empty-item (cleared line behind state)
+  else starts line (nat/saturating-sub (max-depth + behind) state.depth) behind 0 cursor state
+
+-- | An item can start with a blank line, but not with two.
+end-empty-item: State -> State
+end-empty-item state = case state.here.kind of
+  InList listing | listing.open && list/is-empty state.here.done ->
+    let items = item-of state.here listing : listing.items
+    in State { ..state, here = Frame { ..state.here, kind = InList (Listing { ..listing, open = False, items }) }, outer = None }
+  _ -> state
+
+-- | What a line starts.
+data Start
+  | QuoteStart: Start
+  | HeadingStart: (level: Nat) -> (start: Nat) -> (end: Nat) -> Start
+  | Underline: (level: Nat) -> Start
+  | BreakStart: Start
+  | FenceStart: Fence -> Start
+  | MarkupStart: Ending -> Start
+  -- | `no-break` is a place that a thematic break can't get past from here.
+  | ItemStart: Marker -> (after: Nat) -> (no-break: Nat) -> Start
+  | Nothing: Start
+
+-- | Open what a line starts, one container after the other. Without any, it's text. `room` is
+-- how many more containers can be open.
+starts: Line -> (room: Nat) -> (behind: Nat) -> (no-break: Nat) -> Cursor -> State -> State
+starts line room behind no-break cursor state =
+  if is-blank line cursor then state
+  else if 4 <= indent-of cursor then
+    if has-text state then with-text line behind cursor state
+    else
+      let raw = Raw { start = cursor.at, end = 0, lines = [], blanks = [] }
+      in State { ..cleared line behind state, leaf = Indented (with-raw line (advance line 4 cursor) raw) }
+  else case start-of line behind no-break cursor state of
+    QuoteStart ->
+      if 0 < room then
+        starts line (room - 1) 0 no-break (after-quote line cursor) (open Quote cursor.first (cleared line behind state))
+      else with-text line behind cursor state
+    ItemStart marker after stop ->
+      if 0 < room then
+        let (inner, needs) = item-space line cursor after
+        in starts line (room - 1) 0 stop inner (with-item line behind cursor.first marker after needs state)
+      else with-text line behind cursor state
+    Underline level -> case defined line.text (State { ..state, leaf = NoLeaf }) (text-of state) of
+      (Some content, rest) ->
+        with-block (draft/Heading (Span { start = (span-in content content.start content.end).start, end = end-of line }) level content) rest
+      -- The line isn't an underline if all of the lines above it are definitions.
+      (None, rest) -> if 0 < room then starts line (room - 1) 0 no-break cursor rest else with-text line 0 cursor rest
+    HeadingStart level start end ->
+      let content = Content { source = line.text, start, end, origin = source/Same }
+      in with-block (draft/Heading (Span { start = cursor.first, end = end-of line }) level content) (cleared line behind state)
+    BreakStart ->
+      with-block (draft/Ready (tree/ThematicBreak (Span { start = cursor.first, end = end-of line }))) (cleared line behind state)
+    FenceStart fence -> State { ..cleared line behind state, leaf = Fenced fence }
+    MarkupStart ending ->
+      let raw = Raw { start = cursor.at, end = 0, lines = [], blanks = [] }
+      in with-markup line cursor ending raw (cleared line behind state)
+    Nothing -> with-text line behind cursor state
+
+has-text: State -> Bool
+has-text state = case state.leaf of
+  Text _ -> True
+  _ -> False
+
+text-of: State -> List Piece
+text-of state = case state.leaf of
+  Text lines -> lines
+  _ -> []
+
+-- | Add a line to a paragraph, or start one with it. The line doesn't have to be in the
+-- containers around a paragraph to go on with it.
+with-text: Line -> (behind: Nat) -> Cursor -> State -> State
+with-text line behind cursor state =
+  let piece = Part cursor.first line.next
+  in case state.leaf of
+    Text lines -> State { ..state, leaf = Text (source/add piece lines) }
+    _ -> State { ..cleared line behind state, leaf = Text [piece] }
+
+start-of: Line -> (behind: Nat) -> (no-break: Nat) -> Cursor -> State -> Start
+start-of line behind no-break cursor state =
+    case byte line.text.bytes cursor.first of
+      62 -> QuoteStart
+      35 -> heading line cursor
+      96 -> fence line cursor
+      126 -> fence line cursor
+      60 -> case html-block/start line.text line.limit cursor.first (has-text state) of
+        Some ending -> MarkupStart ending
+        None -> Nothing
+      61 -> if in-paragraph && is-underline line cursor then Underline 1 else Nothing
+      45 -> if in-paragraph && is-underline line cursor then Underline 2 else break-or-item
+      42 -> break-or-item
+      95 -> break-or-item
+      _ -> item line cursor in-paragraph no-break
+  where
+    in-paragraph = behind == 0 && has-text state
+    break-or-item =
+      if cursor.first < no-break then item line cursor in-paragraph no-break
+      else case after-marks line.text.bytes line.limit cursor.first 0 of
+        (stop, marks) ->
+          if line.limit <= stop && 3 <= marks then BreakStart else item line cursor in-paragraph stop
+
+is-underline: Line -> Cursor -> Bool
+is-underline line cursor =
+  let bytes = line.text.bytes
+  in line.limit <= skip-gaps bytes line.limit (skip-run bytes (byte bytes cursor.first) line.limit cursor.first)
+
+heading: Line -> Cursor -> Start
+heading line cursor =
+  let
+    bytes = line.text.bytes
+    after = skip-run bytes 35 line.limit cursor.first
+    start = skip-gaps bytes line.limit after
+  in if after <= cursor.first + 6 && (line.limit <= after || after < start) then
+       HeadingStart (nat/saturating-sub after cursor.first) start (heading-end bytes start (before-gaps bytes start line.limit))
+     else Nothing
+
+-- | The end of a heading's text, without the number signs that can come after it.
+heading-end: Bytes -> (start: Nat) -> (end: Nat) -> Nat
+heading-end bytes start end =
+  let mark = before-run bytes 35 start end
+  in if start < mark then (if is-gap (byte bytes (mark - 1)) then before-gaps bytes start mark else end)
+     else start
+
+-- | Go over the marks of a thematic break, and count them.
+after-marks: Bytes -> (limit: Nat) -> (at: Nat) -> (marks: Nat) -> (Nat, Nat)
+after-marks bytes limit at marks = marks-from bytes (byte bytes at) limit at marks
+
+marks-from: Bytes -> (mark: U8) -> (limit: Nat) -> (at: Nat) -> (marks: Nat) -> (Nat, Nat)
+marks-from bytes mark limit at marks =
+  if at < limit then
+    let b = byte bytes at
+    in if b == mark then marks-from bytes mark limit (at + 1) (marks + 1)
+       else if is-gap b then marks-from bytes mark limit (at + 1) marks
+       else (at, marks)
+  else (at, marks)
+
+fence: Line -> Cursor -> Start
+fence line cursor =
+  let
+    bytes = line.text.bytes
+    mark = byte bytes cursor.first
+    after = skip-run bytes mark line.limit cursor.first
+    size = nat/saturating-sub after cursor.first
+    start = skip-gaps bytes line.limit after
+  in if size < 3 || (mark == 96 && has-byte bytes mark line.limit after) then Nothing
+     else FenceStart (Fence
+       { start = cursor.first
+       , mark
+       , size
+       , indent = indent-of cursor
+       , info = unescaped line.text start (before-gaps bytes start line.limit)
+       , lines = []
+       })
+
+ends-fence: Line -> Cursor -> Fence -> Bool
+ends-fence line cursor fence =
+  let
+    bytes = line.text.bytes
+    after = skip-run bytes fence.mark line.limit cursor.first
+  in indent-of cursor < 4 && cursor.first + fence.size <= after && line.limit <= skip-gaps bytes line.limit after
+
+-- | The marker of a list item. In a paragraph, the item needs text, and a number has to be 1.
+item: Line -> Cursor -> (in-paragraph: Bool) -> (no-break: Nat) -> Start
+item line cursor in-paragraph no-break = case marker-at line.text.bytes line.limit cursor.first of
+  Some (marker, after) ->
+    let start = skip-gaps line.text.bytes line.limit after
+    in if (after < line.limit && start == after) || (in-paragraph && (line.limit <= start || not-first marker)) then Nothing
+       else ItemStart marker after no-break
+  None -> Nothing
+
+marker-at: Bytes -> (limit: Nat) -> (at: Nat) -> Option (Marker, Nat)
+marker-at bytes limit at =
+  let b = byte bytes at
+  in if b == 45 || b == 43 || b == 42 then Some (Bullet b, at + 1)
+     else if is-digit b then
+       let
+         end = skip-digits bytes limit at
+         mark = byte bytes end
+       in if end <= at + 9 && (mark == 46 || mark == 41) then Some (Number (number bytes end at 0) mark, end + 1)
+          else None
+     else None
+
+number: Bytes -> (end: Nat) -> (at: Nat) -> Nat -> Nat
+number bytes end at value =
+  if at < end then number bytes end (at + 1) (value * 10 + digit (byte bytes at)) else value
+
+not-first: Marker -> Bool
+not-first marker = case marker of
+  Bullet _ -> False
+  Number value _ -> value /= 1
+
+goes-on: Marker -> Marker -> Bool
+goes-on before after = case before of
+  Bullet mark -> case after of
+    Bullet other -> mark == other
+    Number _ _ -> False
+  Number _ mark -> case after of
+    Bullet _ -> False
+    Number _ other -> mark == other
+
+-- | Where the text of an item starts after its marker, and how many columns of space its other
+-- lines need. If there are more than four after the marker, all but one belong to the text.
+item-space: Line -> Cursor -> (after: Nat) -> (Cursor, Nat)
+item-space line cursor after =
+  let
+    width = nat/saturating-sub after cursor.first
+    marked = cursor-at line after (cursor.first-column + width)
+    space = indent-of marked
+    columns = if is-blank line marked || 4 < space then 1 else space
+  in (advance line columns marked, indent-of cursor + width + columns)
+
+-- | Open an item, in the list that it goes on with or in a new one.
+with-item: Line -> (behind: Nat) -> (start: Nat) -> Marker -> (after: Nat) -> (needs: Nat) -> State -> State
+with-item line behind start marker after needs state =
+  let near = cleared line (nat/saturating-sub behind 1) state
+  in case near.here.kind of
+    InList listing | 0 < behind && goes-on listing.marker marker ->
+      let again = Listing { ..listing, needs, after, open = True, items = items-of near.here listing }
+      in State { ..near, here = Frame { kind = InList again, start, done = [] }, outer = None }
+    _ ->
+      let listing = Listing { start, marker, needs, after, open = True, items = [] }
+      in open (InList listing) start (if 0 < behind then close-here line.text near else near)
+
+-- | The items of a list, last one first.
+items-of: Frame -> Listing -> List Item
+items-of frame listing = if listing.open then item-of frame listing : listing.items else listing.items
+
+item-of: Frame -> Listing -> Item
+item-of frame listing = Item { span = Span { start = frame.start, end }, children = list/reverse frame.done }
+  where
+    end = case frame.done of
+      last : _ -> (span-of last).end
+      [] -> listing.after
+
+open: Kind -> (start: Nat) -> State -> State
+open kind start state = State
+  { ..state
+  , here = Frame { kind, start, done = [] }
+  , around = state.here : state.around
+  , depth = state.depth + 1
+  , outer = None
+  }
+
+with-block: Block -> State -> State
+with-block block state = State { ..state, here = Frame { ..state.here, done = block : state.here.done } }
+
+-- | Close the block that's open, and the innermost `count` containers.
+cleared: Line -> (count: Nat) -> State -> State
+cleared line count state = close-leaf line.text (close-frames line.text count state)
+
+close-frames: Source -> (count: Nat) -> State -> State
+close-frames text count state =
+  if 0 < count then close-frames text (count - 1) (close-here text (close-leaf text state)) else state
+
+close-here: Source -> State -> State
+close-here text state = case state.around of
+  [] -> state
+  parent : around -> State
+    { ..state
+    , here = Frame { ..parent, done = with-closed text state.last state.here parent.done }
+    , around
+    , depth = nat/saturating-sub state.depth 1
+    , outer = None
+    }
+
+with-closed: Source -> (last: Nat) -> Frame -> List Block -> List Block
+with-closed text last frame blocks = case frame.kind of
+  Root -> blocks
+  Quote -> draft/BlockQuote (Span { start = frame.start, end = last }) (list/reverse frame.done) : blocks
+  InList listing ->
+    let
+      items = list/reverse (items-of frame listing)
+      spans = list/map (\item -> item.span) items
+      start = case listing.marker of
+        Bullet _ -> None
+        Number value _ -> Some value
+      tight = not (is-spaced text.bytes spans || list/any (\item -> is-spaced text.bytes (list/map span-of item.children)) items)
+      end = list/foldl (\_ span -> span.end) listing.after spans
+    in draft/Items (Span { start = listing.start, end }) start tight items : blocks
+
+-- | Whether a blank line comes between two of the parts.
+is-spaced: Bytes -> List Span -> Bool
+is-spaced bytes spans = case spans of
+  before : rest -> case rest of
+    after : _ -> has-blank bytes before.end after.start || is-spaced bytes rest
+    [] -> False
+  [] -> False
+
+-- | Whether there's a second line ending before a line starts.
+has-blank: Bytes -> (at: Nat) -> (end: Nat) -> Bool
+has-blank bytes at end = line-limit bytes end (after-ending bytes (line-limit bytes end at)) < end
+
+close-leaf: Source -> State -> State
+close-leaf text state =
+  let closed = State { ..state, leaf = NoLeaf }
+  in case state.leaf of
+    NoLeaf -> state
+    Text lines -> case defined text closed lines of
+      (Some content, rest) -> with-block (draft/Paragraph (span-in content content.start content.end) content) rest
+      (None, rest) -> rest
+    Fenced fence ->
+      let span = Span { start = fence.start, end = state.last }
+      in with-block (draft/Ready (tree/Code span fence.info (source/together text fence.lines))) closed
+    Indented raw -> with-block (draft/Ready (tree/Code (raw-span raw) "" (source/together text raw.lines))) closed
+    Markup _ raw -> with-block (draft/Ready (tree/Html (raw-span raw) (source/together text raw.lines))) closed
+
+raw-span: Raw -> Span
+raw-span raw = Span { start = raw.start, end = raw.end }
+
+-- | Take the definitions from the start of a paragraph. The rest is what's left of its text.
+defined: Source -> State -> List Piece -> (Option Content, State)
+defined text state lines =
+  let content = source/content text lines
+  in definitions content (before-gaps content.source.bytes content.start content.end) content.start state
+
+definitions: Content -> (end: Nat) -> (at: Nat) -> State -> (Option Content, State)
+definitions content end at state =
+  if at < end then case reference/definition content.source end at of
+    Some found ->
+      let next = found.next
+      in if at < next then definitions content end next (with-definition content at found state) else (None, state)
+    None -> (Some (Content { ..content, start = at, end }), state)
+  else (None, state)
+
+with-definition: Content -> (start: Nat) -> reference/Definition -> State -> State
+with-definition content start found state =
+  let
+    span = span-in content start (before-gaps content.source.bytes start found.next)
+    references = reference/add found state.references
+  in with-block (draft/Ready (tree/Definition span found.label found.url found.title)) (State { ..state, references })
+
+-- | The end of a line without the white space there.
+end-of: Line -> Nat
+end-of line = before-gaps line.text.bytes line.start line.limit
+
+-- | Add the rest of a line, with its line ending. What's left of a tab becomes spaces.
+with-rest: Line -> Cursor -> List Piece -> List Piece
+with-rest line cursor pieces =
+  let
+    rest =
+      if cursor.in-tab then Part (cursor.at + 1) line.next : Literal (left-of-tab (cursor.column % 4)) : pieces
+      else source/add (Part cursor.at line.next) pieces
+  in if line.limit == line.next then Literal "\n" : rest else rest
+
+left-of-tab: (column: Nat) -> String
+left-of-tab column = case column of
+  1 -> "   "
+  2 -> "  "
+  _ -> " "
+
+with-raw: Line -> Cursor -> Raw -> Raw
+with-raw line cursor raw =
+  if is-blank line cursor then Raw { ..raw, blanks = with-rest line cursor raw.blanks }
+  else
+    let before = list/foldl (\lines piece -> source/add piece lines) raw.lines (list/reverse raw.blanks)
+    in Raw { ..raw, end = end-of line, lines = with-rest line cursor before, blanks = [] }

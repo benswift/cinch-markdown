@@ -1,12 +1,10 @@
 # cinch-markdown
 
 Markdown for the standard library of [Cinch](https://cinch.systems/), as the
-module `text/markdown`. It's written in Cinch. It's meant to parse CommonMark
-and GitHub's extensions into a tree with source positions, and to render HTML
-from the tree.
+module `text/markdown`. It's written in Cinch. It parses a document into a
+tree with the place of each node in the text, and renders HTML from the tree.
 
-There's no parser yet, only the tests for one. `markdown/to-html` returns the
-whole text as one paragraph.
+It parses all of CommonMark 0.31.2. GitHub's extensions aren't there yet.
 
 It hasn't been proposed to Cinch yet. Until it's in the library, a program can
 name it in its `package.toml`, and imports `text/markdown` either way:

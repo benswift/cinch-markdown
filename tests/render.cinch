@@ -18,7 +18,7 @@ rendered documents = case documents of
   JArr document rest -> do
     source <-? field "markdown" document
     others <-? rendered rest
-    Some (JArr (JStr (markdown/to-html source)) others)
+    Some (JArr (JStr (markdown/render (markdown/usual markdown/Trusted) (markdown/parse source))) others)
   JArrEnd -> Some JArrEnd
   _ -> None
 

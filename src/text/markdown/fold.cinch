@@ -1,0 +1,122 @@
+-- | Unicode's case folding, for the labels of links.
+--
+-- Two texts match if their folded forms are the same. Capitals stand for both cases there,
+-- where Unicode's own table has mostly small letters.
+
+#![deny(undeclared-diverges)]
+
+import data/char as char
+import data/list as list
+import data/machine
+import data/option as option
+import data/string as string
+import data/unicode as unicode
+
+export push-folded
+
+-- | Add the folded form of a character to a text. Some characters fold to several, as in `ß`.
+push-folded: string/Builder %1 -> Char -> string/Builder
+push-folded out character = case several (char/to-u32 character) of
+  "" -> string/sb-push-char out (single character)
+  text -> string/sb-push-str out text
+
+-- | The folding of a character that has one character for it. In Unicode's table, the dotless
+-- `ı` only matches itself, though its capital is `I`.
+single: Char -> Char
+single character =
+  let code = char/to-u32 character
+  in if code == 0x131 then character
+     else
+       let small = moved unicode/case-range-lower 1 code
+       in option/from character (char/from-u32 (moved unicode/case-range-upper 0 small))
+
+-- | A code in another case. In ranges where the cases take turns, the code of a small letter
+-- is an odd number of places from the start.
+moved: (unicode/CaseRange -> I32) -> (odd: U32) -> U32 -> U32
+moved delta odd code = case nearest code of
+  Some range | unicode/case-range-low range <= code && code <= unicode/case-range-high range ->
+    let
+      by = delta range
+      low = unicode/case-range-low range
+    in if by == unicode/upper-lower then
+         wrapping-add-u32 low (bit-or-u32 (bit-and-u32 (wrapping-sub-u32 code low) 0xFFFFFFFE) odd)
+       else wrapping-add-u32 code (wrapping-i32-to-u32 by)
+  _ -> code
+
+-- | The last range that starts at a code or before it, or the first one if none does.
+nearest: U32 -> Option unicode/CaseRange
+nearest code = unicode/case-range-at (list/foldl nearer 0 [1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1])
+  where
+    nearer: U64 -> U64 -> U64
+    nearer at step = case unicode/case-range-at (wrapping-add-u64 at step) of
+      Some range | unicode/case-range-low range <= code -> wrapping-add-u64 at step
+      _ -> at
+
+-- | The folding of a character that has several characters for it, or nothing for the others.
+several: U32 -> String
+several code = case code of
+  0xDF -> "SS"
+  0x130 -> "I\u{307}"
+  0x149 -> "\u{2BC}N"
+  0x1F0 -> "J\u{30C}"
+  0x390 -> "\u{399}\u{308}\u{301}"
+  0x3B0 -> "\u{3A5}\u{308}\u{301}"
+  0x587 -> "\u{535}\u{552}"
+  0x1E96 -> "H\u{331}"
+  0x1E97 -> "T\u{308}"
+  0x1E98 -> "W\u{30A}"
+  0x1E99 -> "Y\u{30A}"
+  0x1E9A -> "A\u{2BE}"
+  0x1E9E -> "SS"
+  0x1F50 -> "\u{3A5}\u{313}"
+  0x1F52 -> "\u{3A5}\u{313}\u{300}"
+  0x1F54 -> "\u{3A5}\u{313}\u{301}"
+  0x1F56 -> "\u{3A5}\u{313}\u{342}"
+  0x1FB2 -> "\u{1FBA}\u{399}"
+  0x1FB3 -> "\u{391}\u{399}"
+  0x1FB4 -> "\u{386}\u{399}"
+  0x1FB6 -> "\u{391}\u{342}"
+  0x1FB7 -> "\u{391}\u{342}\u{399}"
+  0x1FBC -> "\u{391}\u{399}"
+  0x1FC2 -> "\u{1FCA}\u{399}"
+  0x1FC3 -> "\u{397}\u{399}"
+  0x1FC4 -> "\u{389}\u{399}"
+  0x1FC6 -> "\u{397}\u{342}"
+  0x1FC7 -> "\u{397}\u{342}\u{399}"
+  0x1FCC -> "\u{397}\u{399}"
+  0x1FD2 -> "\u{399}\u{308}\u{300}"
+  0x1FD3 -> "\u{399}\u{308}\u{301}"
+  0x1FD6 -> "\u{399}\u{342}"
+  0x1FD7 -> "\u{399}\u{308}\u{342}"
+  0x1FE2 -> "\u{3A5}\u{308}\u{300}"
+  0x1FE3 -> "\u{3A5}\u{308}\u{301}"
+  0x1FE4 -> "\u{3A1}\u{313}"
+  0x1FE6 -> "\u{3A5}\u{342}"
+  0x1FE7 -> "\u{3A5}\u{308}\u{342}"
+  0x1FF2 -> "\u{1FFA}\u{399}"
+  0x1FF3 -> "\u{3A9}\u{399}"
+  0x1FF4 -> "\u{38F}\u{399}"
+  0x1FF6 -> "\u{3A9}\u{342}"
+  0x1FF7 -> "\u{3A9}\u{342}\u{399}"
+  0x1FFC -> "\u{3A9}\u{399}"
+  0xFB00 -> "FF"
+  0xFB01 -> "FI"
+  0xFB02 -> "FL"
+  0xFB03 -> "FFI"
+  0xFB04 -> "FFL"
+  0xFB05 -> "ST"
+  0xFB06 -> "ST"
+  0xFB13 -> "\u{544}\u{546}"
+  0xFB14 -> "\u{544}\u{535}"
+  0xFB15 -> "\u{544}\u{53B}"
+  0xFB16 -> "\u{54E}\u{546}"
+  0xFB17 -> "\u{544}\u{53D}"
+  _ | 0x1F80 <= code && code <= 0x1FAF -> with-iota (bit-and-u32 code 0x3F)
+  _ -> ""
+
+-- | The 48 Greek letters from U+1F80, which are three groups of eight in two cases. Each folds
+-- to a letter without the iota below it, and an iota.
+with-iota: U32 -> String
+with-iota place =
+  let letter = wrapping-add-u32 (bit-and-u32 place 7) (if place < 0x10 then 0x1F08 else if place < 0x20 then 0x1F28 else 0x1F68)
+  in string/pack (list/filter-map char/from-u32 [letter, 0x399])

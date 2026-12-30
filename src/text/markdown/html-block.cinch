@@ -1,0 +1,88 @@
+-- | How a line starts a block of HTML, and where the block ends.
+
+#![deny(undeclared-diverges)]
+
+import data/char as char
+import data/list as list
+import data/machine
+import data/string as string
+
+import text/markdown/scan (
+  close-tag, find-any, is-gap, is-letter, open-tag, skip-gaps, skip-name, starts-with
+)
+import text/markdown/source (Source, byte, slice)
+
+export Ending (..), start, ends-at
+
+data Ending
+  -- | The block ends with the line that has one of these texts.
+  | AfterText: List String -> Ending
+  | BeforeBlank: Ending
+
+-- | Whether the block ends with a line, given from the place where the block's part of it starts.
+ends-at: Bytes -> (limit: Nat) -> (at: Nat) -> Ending -> Bool
+ends-at bytes limit at ending = case ending of
+  AfterText texts -> is-some (find-any bytes limit texts at)
+  BeforeBlank -> False
+
+-- | The ending of the block that starts with a `<`, if one does. A tag that HTML doesn't know
+-- can't interrupt a paragraph.
+start: Source -> (limit: Nat) -> (at: Nat) -> (in-paragraph: Bool) -> Option Ending
+start source limit at in-paragraph = case byte source.bytes (at + 1) of
+    33 -> declared
+    63 -> Some (AfterText ["?>"])
+    47 -> closing-tag source limit (at + 2) in-paragraph
+    _ -> opening-tag source limit (at + 1) in-paragraph
+  where
+    is-at text = starts-with source.bytes limit at text
+    declared =
+      if is-at "<!--" then Some (AfterText ["-->"])
+      else if is-at "<![CDATA[" then Some (AfterText ["]]>"])
+      else if is-letter (byte source.bytes (at + 2)) then Some (AfterText [">"])
+      else None
+
+opening-tag: Source -> (limit: Nat) -> (at: Nat) -> (in-paragraph: Bool) -> Option Ending
+opening-tag source limit at in-paragraph =
+  let
+    next = skip-name source.bytes limit at
+    name = tag-name source at next
+  in if list/elem name ["pre", "script", "style", "textarea"] then
+       if ends-name source.bytes limit next then Some (AfterText ["</pre>", "</script>", "</style>", "</textarea>"])
+       else None
+     else if is-block name && ends-name-or-tag source.bytes limit next then Some BeforeBlank
+     else if in-paragraph then None
+     else alone source.bytes limit (open-tag source.bytes limit at)
+
+closing-tag: Source -> (limit: Nat) -> (at: Nat) -> (in-paragraph: Bool) -> Option Ending
+closing-tag source limit at in-paragraph =
+  let next = skip-name source.bytes limit at
+  in if is-block (tag-name source at next) && ends-name-or-tag source.bytes limit next then
+       Some BeforeBlank
+     else if in-paragraph then None
+     else alone source.bytes limit (close-tag source.bytes limit at)
+
+tag-name: Source -> (start: Nat) -> (end: Nat) -> String
+tag-name source start end = string/pack (list/map char/to-lower-ascii (string/unpack (slice source start end)))
+
+-- | A tag that has a line to itself starts a block.
+alone: Bytes -> (limit: Nat) -> (next: Option Nat) -> Option Ending
+alone bytes limit next = case next of
+  Some after | limit <= skip-gaps bytes limit after -> Some BeforeBlank
+  _ -> None
+
+ends-name: Bytes -> (limit: Nat) -> (at: Nat) -> Bool
+ends-name bytes limit at = limit <= at || is-gap (byte bytes at) || byte bytes at == 62
+
+ends-name-or-tag: Bytes -> (limit: Nat) -> (at: Nat) -> Bool
+ends-name-or-tag bytes limit at = ends-name bytes limit at || (byte bytes at == 47 && byte bytes (at + 1) == 62)
+
+-- | Whether a tag starts a block even in a paragraph, and with other text on its line.
+is-block: (name: String) -> Bool
+is-block name = list/elem name
+  ["address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center"
+  , "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset"
+  , "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5"
+  , "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu"
+  , "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section"
+  , "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"
+  ]

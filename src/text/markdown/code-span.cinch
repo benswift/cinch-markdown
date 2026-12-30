@@ -1,0 +1,97 @@
+-- | Code between backticks.
+
+#![deny(undeclared-diverges)]
+
+import data/list as list
+import data/machine
+import data/nat as nat
+import data/set (Bin, Set, Tip)
+import data/set as set
+import data/string as string
+
+import text/markdown/scan (letter, skip-run)
+import text/markdown/source (Literal, Part, Piece, Source, after-ending, byte, line-limit, together)
+
+export Ticks (..), all-ticks, ticks-at, code-text
+
+-- | A run of backticks. `close` is the start of the next run of the same size. A backslash before
+-- the run takes one backtick from it, and `less` is the `close` of the run that's left.
+data Ticks = { start: Nat, size: Nat, close: Option Nat, less: Option Nat }
+
+-- | All of the runs in a part of a text. Looking for the end of each code span on its own would
+-- take too long in a text with many runs that don't match.
+all-ticks: Bytes -> (end: Nat) -> (at: Nat) -> List Ticks
+all-ticks bytes end at = closed (runs bytes end at []) set/empty []
+
+-- | The runs of backticks, last one first.
+runs: Bytes -> (end: Nat) -> (at: Nat) -> List Seen -> List Seen
+runs bytes end at found =
+  if at < end then
+    let
+      next = skip-run bytes 96 end at
+      run = Seen { start = at, size = nat/saturating-sub next at }
+    in if at < next then runs bytes end next (run : found)
+       else runs bytes end (at + 1) found
+  else found
+
+data Seen = { start: Nat, size: Nat }
+
+instance Ord_Seen: Ord Seen
+  (<) a b = a.size < b.size
+  (<=) a b = a.size <= b.size
+  (>) a b = a.size > b.size
+  (>=) a b = a.size >= b.size
+
+-- | Find the ends of the runs, from the last one to the first. `after` has the nearest run of
+-- each size after them.
+closed: List Seen -> (after: Set Seen) -> List Ticks -> List Ticks
+closed found after ticks = case found of
+  [] -> ticks
+  run : rest ->
+    let
+      close = of-size run.size after
+      less = of-size (nat/saturating-sub run.size 1) after
+      known = Ticks { start = run.start, size = run.size, close, less }
+    in closed rest (set/insert run after) (known : ticks)
+
+of-size: Nat -> Set Seen -> Option Nat
+of-size size seen = case seen of
+  Tip -> None
+  Bin _ run smaller larger ->
+    if size < run.size then of-size size smaller
+    else if run.size < size then of-size size larger
+    else Some run.start
+
+-- | The run at a place, and the runs from there on.
+ticks-at: (at: Nat) -> List Ticks -> (Option Ticks, List Ticks)
+ticks-at at ticks = case ticks of
+  [] -> (None, [])
+  run : rest ->
+    if run.start + run.size <= at then ticks-at at rest
+    else if run.start == at then (Some run, ticks)
+    else (Some (Ticks { ..run, start = at, size = nat/saturating-sub run.size 1, close = run.less }), ticks)
+
+-- | The text of a code span. A line ending counts as a space, and one space at each end isn't
+-- part of the text unless there's nothing else.
+code-text: Source -> (start: Nat) -> (end: Nat) -> String
+code-text source start end =
+  let
+    text = together source (lines source.bytes end start [])
+    size = string/byte-length text
+  in if letter text 0 == 32 && letter text (nat/saturating-sub size 1) == 32 && not (only-spaces text size 0) then
+       string/slice-bytes text 1 (nat/saturating-sub size 1)
+     else text
+
+lines: Bytes -> (end: Nat) -> (at: Nat) -> List Piece -> List Piece
+lines bytes end at pieces =
+  if at < end then
+    let limit = line-limit bytes end at
+    in if limit < end then
+        let next = after-ending bytes limit
+        in if at < next then lines bytes end next (Literal " " : Part at limit : pieces) else pieces
+       else Part at end : pieces
+  else pieces
+
+only-spaces: String -> (size: Nat) -> (at: Nat) -> Bool
+only-spaces text size at =
+  if at < size then letter text at == 32 && only-spaces text size (at + 1) else True

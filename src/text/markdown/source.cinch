@@ -1,0 +1,163 @@
+-- | The text that's parsed, and the text of a block, which is put together from parts of it.
+
+#![deny(undeclared-diverges)]
+
+import data/bytes as bytes
+import data/list as list
+import data/machine
+import data/string as string
+
+import text/markdown/tree (Span)
+
+export Source (..), new, start-of, byte, slice
+export Piece (..), add, together
+export Content (..), Origin (..), content, span-in, line-limit, after-ending, later
+
+-- | A text. `slice` cuts parts from the `String` without checking them, and the parser reads
+-- the bytes.
+data Source = { text: String, bytes: Bytes, has-nul: Bool }
+
+new: String -> Source
+new text =
+  let bytes = string/to-bytes text
+  in Source { text, bytes, has-nul = any-nul bytes 0 }
+
+any-nul: Bytes -> Nat -> Bool
+any-nul bytes at =
+  if at < bytes/len bytes then bytes/get-u8 bytes at == 0 || any-nul bytes (at + 1)
+  else False
+
+-- | Where the text starts, after the byte order mark that there can be.
+start-of: Source -> Nat
+start-of source =
+  if byte source.bytes 0 == 0xEF && byte source.bytes 1 == 0xBB && byte source.bytes 2 == 0xBF then 3 else 0
+
+-- | The byte at a place, or 0 after the end.
+#[inline(always)]
+byte: Bytes -> Nat -> U8
+byte bytes at = if at < bytes/len bytes then bytes/get-u8 bytes at else 0
+
+-- | A part of the text, with U+FFFD for each NUL, as the CommonMark spec says.
+slice: Source -> (start: Nat) -> (end: Nat) -> String
+slice source start end =
+  if source.has-nul then string/concat-all (between-nuls source start start end [])
+  else string/slice-bytes source.text start end
+
+between-nuls: Source -> (start: Nat) -> (at: Nat) -> (end: Nat) -> List String -> List String
+between-nuls source start at end parts =
+  if at < end then
+    if byte source.bytes at == 0 then
+      let part = string/slice-bytes source.text start at
+      in between-nuls source (at + 1) (at + 1) end ("\u{FFFD}" : part : parts)
+    else between-nuls source start (at + 1) end parts
+  else list/reverse (string/slice-bytes source.text start end : parts)
+
+-- | The larger number, with proof that it's at least the first.
+later: (floor: Nat) -> Nat -> { r: Nat | floor <= r }
+later floor at = if floor <= at then at else floor
+
+-- | What the text of a block is put together from.
+data Piece
+  | Part: (start: Nat) -> (end: Nat) -> Piece
+  | Literal: String -> Piece
+
+-- | Add to pieces that have the last one first. A part that follows on from the last one makes
+-- that longer.
+add: Piece -> List Piece -> List Piece
+add piece pieces = case pieces of
+  Part start end : rest -> case piece of
+    Part from until | from == end -> Part start until : rest
+    _ -> piece : pieces
+  _ -> piece : pieces
+
+-- | The text of the pieces, which have the last one first.
+together: Source -> List Piece -> String
+together source pieces = case pieces of
+    [Part start end] -> slice source start end
+    _ -> string/concat-all (list/foldl (\texts piece -> text-of piece : texts) [] pieces)
+  where
+    text-of piece = case piece of
+      Part start end -> slice source start end
+      Literal text -> text
+
+-- | The text of a block, from `start` to `end`. It's a part of the document if all of its lines
+-- follow on from each other there, and a text of its own otherwise.
+data Content = { source: Source, start: Nat, end: Nat, origin: Origin }
+
+-- | Where the parts of a text of its own were in the document.
+data Origin
+  | Same: Origin
+  | Moved: (at: Nat) -> (from: Nat) -> Origin
+  -- | What's before `at` is in the first one.
+  | Split: (at: Nat) -> Origin -> Origin -> Origin
+
+-- | The content that pieces make, which have the last one first. A line ending after the last
+-- of them isn't part of it.
+content: Source -> List Piece -> Content
+content source pieces = case pieces of
+  [Part start end] -> Content { source, start, end, origin = Same }
+  [Literal _, Part start end] -> Content { source, start, end, origin = Same }
+  _ ->
+    let
+      (texts, origins) = laid-out source (list/reverse pieces) 0 [] []
+      text = string/concat-all (list/reverse texts)
+      bytes = string/to-bytes text
+    in Content
+      { source = Source { text, bytes, has-nul = source.has-nul }
+      , start = 0
+      , end = bytes/len bytes
+      , origin = balanced 64 (list/reverse origins)
+      }
+
+-- | The text of each piece and the origin of each part, both with the last one first. A NUL
+-- stays as it is, so that places after it still match.
+laid-out: Source -> List Piece -> (at: Nat) -> List String -> List (Nat, Origin) -> (List String, List (Nat, Origin))
+laid-out source pieces at texts origins = case pieces of
+  [] -> (texts, origins)
+  Part start end : rest ->
+    let text = string/slice-bytes source.text start end
+    in laid-out source rest (at + string/byte-length text) (text : texts) ((at, Moved at start) : origins)
+  Literal text : rest -> laid-out source rest (at + string/byte-length text) (text : texts) origins
+
+-- | A tree over the origins. Each round halves how many there are, so 64 rounds are enough for
+-- any list that fits in memory.
+balanced: (rounds: Nat) -> List (Nat, Origin) -> Origin
+balanced rounds origins = case origins of
+  [] -> Same
+  [(_, only)] -> only
+  _ -> if rounds == 0 then Same else balanced (rounds - 1) (in-pairs origins [])
+
+in-pairs: List (Nat, Origin) -> List (Nat, Origin) -> List (Nat, Origin)
+in-pairs origins done = case origins of
+  (first, before) : (second, after) : rest -> in-pairs rest ((first, Split second before after) : done)
+  [last] -> list/reverse (last : done)
+  [] -> list/reverse done
+
+-- | Where a place in a content is in the document.
+place: Origin -> Nat -> Nat
+place origin at = case origin of
+  Same -> at
+  Moved start from -> if start <= at then from + (at - start) else from
+  Split second before after -> if at < second then place before at else place after at
+
+-- | Where a part of a content is in the document. The end comes from the last byte, because
+-- what follows that can be on another line.
+span-in: Content -> (start: Nat) -> (end: Nat) -> Span
+span-in content start end =
+  let from = place content.origin start
+  in Span { start = from, end = if start < end then place content.origin (end - 1) + 1 else from }
+
+-- | The place of the next line ending, or the end of the text.
+line-limit: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+line-limit bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if b == 10 || b == 13 then at else line-limit bytes end (at + 1)
+  else at
+
+-- | The place after a line ending. A carriage return and a line feed are one.
+after-ending: Bytes -> (at: Nat) -> Nat
+after-ending bytes at = case byte bytes at of
+  10 -> at + 1
+  13 -> if byte bytes (at + 1) == 10 then at + 2 else at + 1
+  _ -> at

@@ -1,0 +1,73 @@
+-- | The blocks of a document before their text is read. That has to wait until the end of the
+-- document, because the definition of a link can come after the link.
+
+#![deny(undeclared-diverges)]
+
+import data/list as list
+
+import text/markdown/inline as inline
+import text/markdown/reference (References)
+import text/markdown/source (Content)
+import text/markdown/tree (Span)
+import text/markdown/tree as tree
+
+export Block (..), Item (..), span-of, finish
+
+data Block
+  -- | A block without such text
+  | Ready: tree/Block -> Block
+  | Paragraph: Span -> Content -> Block
+  | Heading: Span -> (level: Nat) -> Content -> Block
+  | BlockQuote: Span -> List Block -> Block
+  -- | A bullet list has no start.
+  | Items: Span -> (start: Option Nat) -> (tight: Bool) -> List Item -> Block
+
+data Item = { span: Span, children: List Block }
+
+span-of: Block -> Span
+span-of block = case block of
+  Ready ready -> tree/block-span ready
+  Paragraph span _ -> span
+  Heading span _ _ -> span
+  BlockQuote span _ -> span
+  Items span _ _ _ -> span
+
+-- | Read the text of the blocks. `budget` is how many bytes links can take from definitions.
+finish: References -> (budget: Nat) -> List Block -> List tree/Block
+finish references budget blocks =
+  let (_, finished) = all-of references budget blocks []
+  in finished
+
+all-of: References -> (budget: Nat) -> List Block -> List tree/Block -> (Nat, List tree/Block)
+all-of references budget blocks done = case blocks of
+  [] -> (budget, list/reverse done)
+  block : rest ->
+    let (left, finished) = one-of references budget block
+    in all-of references left rest (finished : done)
+
+one-of: References -> (budget: Nat) -> Block -> (Nat, tree/Block)
+one-of references budget block = case block of
+  Ready ready -> (budget, ready)
+  Paragraph span content ->
+    let (children, left) = inline/read content references budget
+    in (left, tree/Paragraph span children)
+  Heading span level content ->
+    let (children, left) = inline/read content references budget
+    in (left, tree/Heading span level children)
+  BlockQuote span blocks ->
+    let (left, children) = all-of references budget blocks []
+    in (left, tree/BlockQuote span children)
+  Items span start tight items ->
+    let (left, finished) = items-of references budget items []
+    in case start of
+      None -> (left, tree/BulletList span tight finished)
+      Some number -> (left, tree/OrderedList span number tight finished)
+
+items-of: References -> (budget: Nat) -> List Item -> List tree/Item -> (Nat, List tree/Item)
+items-of references budget items done = case items of
+  [] -> (budget, list/reverse done)
+  item : rest ->
+    let
+      (left, children) = all-of references budget item.children []
+      finished = tree/Item { span = item.span, children }
+    in items-of references left rest (finished : done)

@@ -1,0 +1,115 @@
+-- | The definitions that links refer to by a label.
+
+#![deny(undeclared-diverges)]
+
+import data/char as char
+import data/machine
+import data/option as option
+import data/set (Bin, Set, Tip)
+import data/set as set
+import data/string as string
+
+import text/markdown/fold (push-folded)
+import text/markdown/scan (
+  destination, is-gap, is-space, label, skip-gaps, skip-spaces, title, unescaped
+)
+import text/markdown/source (Source, byte, slice)
+
+export Reference (..), References, none, add, find
+export Definition (..), definition
+
+-- | What a label stands for. `name` is what `name-of` gives for the label.
+data Reference = { name: String, url: String, title: Option String }
+
+instance Ord_Reference: Ord Reference
+  (<) a b = a.name < b.name
+  (<=) a b = a.name <= b.name
+  (>) a b = a.name > b.name
+  (>=) a b = a.name >= b.name
+
+-- | A balanced tree. The names come from the document, which could have a great many that
+-- collide in a hash map.
+type References = Set Reference
+
+none: References
+none = set/empty
+
+-- | Add what a label stands for, unless it has been defined before.
+add: Definition -> References -> References
+add found references =
+  let name = name-of found.label
+  in case named-in name references of
+    Some _ -> references
+    None -> set/insert (Reference { name, url = found.url, title = found.title }) references
+
+-- | What a label in a text stands for.
+find: Source -> (start: Nat) -> (end: Nat) -> References -> Option Reference
+find source start end references =
+  if set/is-empty references then None else named-in (name-of (slice source start end)) references
+
+named-in: String -> References -> Option Reference
+named-in name references = case references of
+  Tip -> None
+  Bin _ found before after ->
+    if name < found.name then named-in name before
+    else if found.name < name then named-in name after
+    else Some found
+
+-- | The form in which labels are compared. Case is folded, each run of white space is one
+-- space, and there's none at either end.
+name-of: String -> String
+name-of text = string/sb-finish (named (string/unpack text) False False (string/sb-new ()))
+
+named: List Char -> (begun: Bool) -> (gap: Bool) -> string/Builder %1 -> string/Builder
+named characters begun gap out = case characters of
+  [] -> out
+  next : rest ->
+    if is-blank next then named rest begun True out
+    else if begun && gap then named rest True False (push-folded (string/sb-push-str out " ") next)
+    else named rest True False (push-folded out next)
+
+is-blank: Char -> Bool
+is-blank character =
+  let code = char/to-u32 character
+  in code == 32 || code == 9 || code == 10 || code == 13
+
+-- | A definition and the place after it, which is the start of a line or the end of the text.
+data Definition = { next: Nat, label: String, url: String, title: Option String }
+
+-- | The definition at a place, as in `[label]: url "title"`.
+definition: Source -> (end: Nat) -> (at: Nat) -> Option Definition
+definition source end at = do
+  let bytes = source.bytes
+  name <-? label bytes end at
+  colon <-? if name.next < end && byte bytes name.next == 58 then Some name.next else None
+  target <-? destination bytes end (skip-spaces bytes end (colon + 1))
+  let
+    plain = Definition
+      { next = target.next
+      , label = slice source name.start name.end
+      , url = unescaped source target.start target.end
+      , title = None
+      }
+  or-else (titled source end plain) (plain-until (line-end bytes end target.next) plain)
+
+plain-until: Option Nat -> Definition -> Option Definition
+plain-until next plain = option/map (\next -> Definition { ..plain, next }) next
+
+-- | A definition with the title that comes after it. White space has to come before the title,
+-- and nothing else can be on its line.
+titled: Source -> (end: Nat) -> Definition -> Option Definition
+titled source end plain = do
+  let gap = skip-spaces source.bytes end plain.next
+  found <-? if plain.next < gap then title source.bytes end gap else None
+  next <-? line-end source.bytes end found.next
+  Some (Definition { ..plain, next, title = Some (unescaped source found.start found.end) })
+
+-- | The start of the next line, if only spaces and tabs come before it.
+line-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
+line-end bytes end at =
+  let last = skip-gaps bytes end at
+  in if end <= last then Some end
+     else case byte bytes last of
+       10 -> Some (last + 1)
+       13 -> Some (if byte bytes (last + 1) == 10 then last + 2 else last + 1)
+       _ -> None

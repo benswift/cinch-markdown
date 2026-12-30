@@ -1,0 +1,384 @@
+-- | The small parts of the syntax, which the block and the inline parser share. A function that
+-- skips returns the place where it stopped, and one that finds something also says where it is.
+
+#![deny(undeclared-diverges)]
+
+import data/bytes as bytes
+import data/char as char
+import data/list as list
+import data/machine
+import data/nat as nat
+import data/string as string
+import data/unicode as unicode
+import text/html as html
+
+import text/markdown/source (Source, byte, later, slice)
+
+export is-gap, is-space, is-letter, is-digit, is-word, is-punctuation, is-control
+export skip-gaps, skip-spaces, skip-digits, skip-run, before-gaps, before-run, has-byte, digit
+export starts-with, find-any, letter
+export Found (..), label, destination, title, entity, unescaped
+export open-tag, close-tag, skip-name
+export code-before, code-after, is-space-code, is-punctuation-code
+
+-- | A space or a tab.
+#[inline(always)]
+is-gap: U8 -> Bool
+is-gap b = b == 32 || b == 9
+
+-- | A space, a tab or a line ending.
+#[inline(always)]
+is-space: U8 -> Bool
+is-space b = b == 32 || b == 9 || b == 10 || b == 13
+
+is-letter: U8 -> Bool
+is-letter b = (97 <= b && b <= 122) || (65 <= b && b <= 90)
+
+is-digit: U8 -> Bool
+is-digit b = 48 <= b && b <= 57
+
+is-hex-digit: U8 -> Bool
+is-hex-digit b = is-digit b || (97 <= b && b <= 102) || (65 <= b && b <= 70)
+
+-- | An ASCII letter or digit.
+is-word: U8 -> Bool
+is-word b = is-letter b || is-digit b
+
+-- | ASCII punctuation, which a backslash can escape.
+is-punctuation: U8 -> Bool
+is-punctuation b = (33 <= b && b <= 47) || (58 <= b && b <= 64) || (91 <= b && b <= 96) || (123 <= b && b <= 126)
+
+-- | An ASCII control character. NUL doesn't count, because it stands for U+FFFD.
+is-control: U8 -> Bool
+is-control b = (0 < b && b < 32) || b == 127
+
+-- | Skip spaces and tabs.
+skip-gaps: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-gaps bytes end at =
+  if at < end then (if is-gap (byte bytes at) then skip-gaps bytes end (at + 1) else at) else at
+
+-- | Skip spaces, tabs and line endings.
+skip-spaces: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-spaces bytes end at =
+  if at < end then (if is-space (byte bytes at) then skip-spaces bytes end (at + 1) else at) else at
+
+skip-digits: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-digits bytes end at =
+  if at < end then (if is-digit (byte bytes at) then skip-digits bytes end (at + 1) else at) else at
+
+-- | Skip bytes that are all the same.
+skip-run: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
+skip-run bytes b end at =
+  if at < end then (if byte bytes at == b then skip-run bytes b end (at + 1) else at) else at
+
+-- | The end of a part of the text without the white space there.
+before-gaps: Bytes -> (start: Nat) -> (end: Nat) -> Nat
+before-gaps bytes start end =
+  if start < end then (if is-space (byte bytes (end - 1)) then before-gaps bytes start (end - 1) else end)
+  else end
+
+-- | The start of the bytes at the end of a part that are all the same.
+before-run: Bytes -> U8 -> (start: Nat) -> (end: Nat) -> Nat
+before-run bytes b start end =
+  if start < end then (if byte bytes (end - 1) == b then before-run bytes b start (end - 1) else end)
+  else end
+
+has-byte: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Bool
+has-byte bytes b end at =
+  if at < end then byte bytes at == b || has-byte bytes b end (at + 1) else False
+
+lower: U8 -> U8
+lower b = if 65 <= b && b <= 90 then bit-or-u8 b 32 else b
+
+-- | Whether an ASCII text is at a place. Its small letters match capitals too.
+starts-with: Bytes -> (end: Nat) -> (at: Nat) -> String -> Bool
+starts-with bytes end at wanted =
+  let size = string/byte-length wanted
+  in at + size <= end && same bytes at wanted size 0
+
+same: Bytes -> (at: Nat) -> String -> (size: Nat) -> (n: Nat) -> Bool
+same bytes at wanted size n =
+  if n < size then
+    let
+      b = byte bytes (at + n)
+      w = letter wanted n
+    in (b == w || lower b == w) && same bytes at wanted size (n + 1)
+  else True
+
+-- | A byte of a text that's a `String`, or 0 after its end.
+letter: String -> Nat -> U8
+letter text n = if n <= 9223372036854775807 then string/get-u8-at text (nat/to-i64 n) else 0
+
+-- | The end of the first of some texts that's found. They all start with the same byte.
+find-any: Bytes -> (end: Nat) -> List String -> (at: Nat) -> Option Nat
+find-any bytes end wanted at = case wanted of
+  first : _ -> find-from bytes end (letter first 0) wanted at
+  [] -> None
+
+find-from: Bytes -> (end: Nat) -> (first: U8) -> List String -> (at: Nat) -> Option Nat
+find-from bytes end first wanted at =
+  if at < end then
+    if byte bytes at == first then case list/find (starts-with bytes end at) wanted of
+      Some found -> Some (at + string/byte-length found)
+      None -> find-from bytes end first wanted (at + 1)
+    else find-from bytes end first wanted (at + 1)
+  else None
+
+-- | Something with marks around it. `start` and `end` are inside of them, and `next` is after.
+data Found = { start: Nat, end: Nat, next: Nat }
+
+-- | A link label in its brackets.
+label: Bytes -> (end: Nat) -> (at: Nat) -> Option Found
+label bytes end at =
+  if byte bytes at == 91 then label-end bytes end (at + 1) (at + 1) 0 else None
+
+-- | A label has at most 999 characters, and one of them isn't white space.
+label-end: Bytes -> (end: Nat) -> (start: Nat) -> (at: Nat) -> (size: Nat) -> Option Found
+label-end bytes end start at size =
+  if at < end && size < 1000 then case byte bytes at of
+    91 -> None
+    93 -> if skip-spaces bytes at start < at then Some (Found { start, end = at, next = at + 1 }) else None
+    92 | is-punctuation (byte bytes (at + 1)) -> label-end bytes end start (at + 2) (size + 2)
+    b -> label-end bytes end start (at + 1) (if 128 <= b && b < 192 then size else size + 1)
+  else None
+
+-- | The destination of a link, in angle brackets or on its own.
+destination: Bytes -> (end: Nat) -> (at: Nat) -> Option Found
+destination bytes end at =
+  if byte bytes at == 60 then in-angles bytes end (at + 1) (at + 1)
+  else bare bytes end at at 0
+
+in-angles: Bytes -> (end: Nat) -> (start: Nat) -> (at: Nat) -> Option Found
+in-angles bytes end start at =
+  if at < end then case byte bytes at of
+    62 -> Some (Found { start, end = at, next = at + 1 })
+    60 -> None
+    10 -> None
+    92 | is-punctuation (byte bytes (at + 1)) -> in-angles bytes end start (at + 2)
+    _ -> in-angles bytes end start (at + 1)
+  else None
+
+-- | Parentheses have to be in pairs. As in cmark, they can be nested 32 deep, so that a text
+-- full of them doesn't take long.
+bare: Bytes -> (end: Nat) -> (start: Nat) -> (at: Nat) -> (open: Nat) -> Option Found
+bare bytes end start at open =
+  if at < end then case byte bytes at of
+    92 | is-punctuation (byte bytes (at + 1)) -> bare bytes end start (at + 2) open
+    40 -> if open < 32 then bare bytes end start (at + 1) (open + 1) else None
+    41 -> if open == 0 then ended else bare bytes end start (at + 1) (open - 1)
+    b -> if b == 32 || is-control b then ended else bare bytes end start (at + 1) open
+  else ended
+  where
+    ended = if open == 0 && start < at then Some (Found { start, end = at, next = at }) else None
+
+-- | The title of a link, in quotation marks or parentheses.
+title: Bytes -> (end: Nat) -> (at: Nat) -> Option Found
+title bytes end at = case byte bytes at of
+  34 -> title-end bytes end 34 (at + 1) (at + 1)
+  39 -> title-end bytes end 39 (at + 1) (at + 1)
+  40 -> title-end bytes end 41 (at + 1) (at + 1)
+  _ -> None
+
+title-end: Bytes -> (end: Nat) -> (close: U8) -> (start: Nat) -> (at: Nat) -> Option Found
+title-end bytes end close start at =
+  if at < end then
+    let b = byte bytes at
+    in if b == close then Some (Found { start, end = at, next = at + 1 })
+       else if b == 40 && close == 41 then None
+       else if b == 92 && is-punctuation (byte bytes (at + 1)) then title-end bytes end close start (at + 2)
+       else title-end bytes end close start (at + 1)
+  else None
+
+-- | A character reference such as `&amp;` or `&#35;`, as the place after it and its text.
+entity: Bytes -> (end: Nat) -> (at: Nat) -> Option (Nat, String)
+entity bytes end at =
+  if byte bytes (at + 1) == 35 then
+    if byte bytes (at + 2) == 120 || byte bytes (at + 2) == 88 then
+      numeric bytes end True 6 (at + 3) (at + 3) 0
+    else numeric bytes end False 7 (at + 2) (at + 2) 0
+  else case html/token-reference bytes at False of
+    -- The function also finds the names that HTML knows without a semicolon.
+    Some (next, value) | next <= end && 0 < next && byte bytes (next - 1) == 59 -> do
+      text <-? string/from-bytes value
+      Some (next, text)
+    _ -> None
+
+numeric: Bytes -> (end: Nat) -> (hex: Bool) -> (most: Nat) -> (start: Nat) -> (at: Nat) -> Nat -> Option (Nat, String)
+numeric bytes end hex most start at value =
+  if at < end then
+    let b = byte bytes at
+    in if b == 59 && start < at then Some (at + 1, character value)
+       else if at < start + most && (if hex then is-hex-digit b else is-digit b) then
+         numeric bytes end hex most start (at + 1) (value * (if hex then 16 else 10) + digit b)
+       else None
+  else None
+
+digit: U8 -> Nat
+digit b =
+  let n = u32-to-nat (u8-to-u32 (lower b))
+  in if 97 <= n then n - 87 else if 48 <= n then n - 48 else 0
+
+character: Nat -> String
+character code = case char/from-code code of
+  Some found | code /= 0 -> string/pack [found]
+  _ -> "\u{FFFD}"
+
+-- | A part of the text with its escapes and character references replaced.
+unescaped: Source -> (start: Nat) -> (end: Nat) -> String
+unescaped source start end = case replaced source start start end [] of
+  [] -> slice source start end
+  parts -> string/concat-all (list/reverse parts)
+
+-- | The parts, with the last one first, or none if there's nothing to replace.
+replaced: Source -> (start: Nat) -> (at: Nat) -> (end: Nat) -> List String -> List String
+replaced source start at end parts =
+  if at < end then case byte source.bytes at of
+    92 | at + 1 < end && is-punctuation (byte source.bytes (at + 1)) ->
+      replaced source (at + 1) (at + 2) end (slice source start at : parts)
+    38 -> case entity source.bytes end at of
+      Some (next, text) ->
+        let after = later (at + 1) next
+        in replaced source after after end (text : slice source start at : parts)
+      None -> replaced source start (at + 1) end parts
+    _ -> replaced source start (at + 1) end parts
+  else if list/is-empty parts then [] else slice source start end : parts
+
+-- | Skip the name of a tag. Without one, it stays where it is.
+skip-name: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-name bytes end at = if at < end && is-letter (byte bytes at) then skip-named bytes end (at + 1) else at
+
+skip-named: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-named bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if is-word b || b == 45 then skip-named bytes end (at + 1) else at
+  else at
+
+-- | An opening tag, from the place after its `<`, as the place after it.
+open-tag: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
+open-tag bytes end at =
+  let named = skip-name bytes end at
+  in if at < named then
+      let
+        last = skip-spaces bytes end (skip-attributes bytes end named)
+        close = if byte bytes last == 47 then last + 1 else last
+      in if close < end && byte bytes close == 62 then Some (close + 1) else None
+     else None
+
+-- | A closing tag, from the place after its `</`, as the place after it.
+close-tag: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
+close-tag bytes end at =
+  let
+    named = skip-name bytes end at
+    close = skip-spaces bytes end named
+  in if at < named && close < end && byte bytes close == 62 then Some (close + 1) else None
+
+skip-attributes: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-attributes bytes end at =
+  if at < end then
+    let next = skip-attribute bytes end at
+    in if at < next then skip-attributes bytes end next else at
+  else at
+
+-- | White space, a name and perhaps a value. If one of them is missing, it stays where it is.
+skip-attribute: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-attribute bytes end at =
+  let
+    name = skip-spaces bytes end at
+    b = byte bytes name
+  in if at < name && (is-letter b || b == 95 || b == 58) then
+      let
+        named = skip-attribute-name bytes end name
+        equals = skip-spaces bytes end named
+      in if equals < end && byte bytes equals == 61 then
+          let
+            value = skip-spaces bytes end (equals + 1)
+            after = skip-value bytes end value
+          in if value < after then after else at
+         else named
+     else at
+
+skip-attribute-name: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-attribute-name bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if is-word b || b == 95 || b == 58 || b == 46 || b == 45 then skip-attribute-name bytes end (at + 1)
+       else at
+  else at
+
+skip-value: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-value bytes end at =
+  let quote = byte bytes at
+  in if quote == 34 || quote == 39 then
+      let close = skip-until bytes quote end (at + 1)
+      in if close < end then close + 1 else at
+     else skip-bare-value bytes end at
+
+skip-until: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
+skip-until bytes b end at =
+  if at < end then (if byte bytes at == b then at else skip-until bytes b end (at + 1)) else at
+
+skip-bare-value: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-bare-value bytes end at = if at < end then case byte bytes at of
+    34 -> at
+    39 -> at
+    60 -> at
+    61 -> at
+    62 -> at
+    96 -> at
+    b -> if is-space b then at else skip-bare-value bytes end (at + 1)
+  else at
+
+-- | The code of the character that ends at a place. The start of a text counts as a line ending.
+code-before: Bytes -> (start: Nat) -> (at: Nat) -> U32
+code-before bytes start at =
+  if start < at then
+    let b = byte bytes (at - 1)
+    in if b < 128 then u8-to-u32 b else code-at bytes (first-byte bytes 3 (at - 1))
+  else 10
+
+-- | The code of the character that starts at a place. The end of a text counts as a line ending.
+code-after: Bytes -> (end: Nat) -> (at: Nat) -> U32
+code-after bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if b < 128 then u8-to-u32 b else code-at bytes at
+  else 10
+
+code-at: Bytes -> Nat -> U32
+code-at bytes at = case string/utf8-scalar-at bytes at of
+  Some found -> char/to-u32 found
+  None -> 65533
+
+-- | Go back to the first byte of a character.
+first-byte: Bytes -> (steps: Nat) -> (at: Nat) -> Nat
+first-byte bytes steps at =
+  if steps == 0 || at == 0 then at
+  else
+    let b = byte bytes at
+    in if 128 <= b && b < 192 then first-byte bytes (steps - 1) (at - 1) else at
+
+-- | Unicode white space, as the CommonMark spec defines it: the category Zs, a tab, a line
+-- feed, a form feed or a carriage return.
+is-space-code: U32 -> Bool
+is-space-code code = case code of
+  9 -> True
+  10 -> True
+  12 -> True
+  13 -> True
+  32 -> True
+  0xA0 -> True
+  0x1680 -> True
+  0x202F -> True
+  0x205F -> True
+  0x3000 -> True
+  _ -> 0x2000 <= code && code <= 0x200A
+
+-- | Unicode punctuation, as the CommonMark spec defines it: the categories P and S. NUL counts
+-- because it stands for U+FFFD, which is a symbol.
+is-punctuation-code: U32 -> Bool
+is-punctuation-code code =
+  if code < 128 then code == 0 || is-punctuation (wrapping-u32-to-u8 code)
+  else case char/from-u32 code of
+    Some found -> unicode/is-punct found || unicode/is-symbol found
+    None -> False

@@ -34,6 +34,14 @@ FENCE = "`" * 32
 GITHUB = ["table", "strikethrough", "autolink", "tagfilter", "tasklist", "footnotes"]
 # The limit for one pathological document
 SECONDS = 5
+# cmark's documents that nest deeper than text/markdown does. They only have to finish.
+DEEPER = {
+    "nested strong emph",
+    "issue #389",
+    "nested block quotes",
+    "empty lines in deeply nested lists",
+    "empty lines in deeply nested lists in blockquote",
+}
 # As in upstream's tests of the library: a stack as small as a task's, and nothing leaked. The
 # heap has room for the largest document under CINCH_RC_DEBUG, which reuses no memory.
 SETTINGS = {
@@ -261,7 +269,10 @@ def main() -> int:
             SECONDS,
         )
         taken = time.monotonic() - start
-        return not isinstance(html, str) and bool(expected.search(html[0])), taken
+        fine = not isinstance(html, str) and (
+            title in DEEPER or bool(expected.search(html[0]))
+        )
+        return fine, taken
 
     with ThreadPoolExecutor(WORKERS) as pool:
         outcomes = dict(zip(runs, pool.map(attempt, runs), strict=True))

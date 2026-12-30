@@ -1,0 +1,83 @@
+-- | The tree of a Markdown document. The nodes have the names that mdast gives them, but for
+-- lists, where the two kinds have a constructor each.
+
+#![deny(undeclared-diverges)]
+
+import data/list as list
+import data/string as string
+
+export Span (..), Block (..), Item (..), Inline (..), block-span, inline-span, plain-text
+
+-- | Where a node is in the text that was parsed. Both numbers count bytes from its start, and
+-- `end` is the first byte after the node.
+data Span = { start: Nat, end: Nat }
+
+data Block
+  | Paragraph: (span: Span) -> (children: List Inline) -> Block
+  -- | The level is from 1 to 6.
+  | Heading: (span: Span) -> (level: Nat) -> (children: List Inline) -> Block
+  | ThematicBreak: (span: Span) -> Block
+  | BlockQuote: (span: Span) -> (children: List Block) -> Block
+  -- | In a tight list, the paragraphs show without space between them.
+  | BulletList: (span: Span) -> (tight: Bool) -> (items: List Item) -> Block
+  | OrderedList: (span: Span) -> (start: Nat) -> (tight: Bool) -> (items: List Item) -> Block
+  -- | `info` is what follows the opening fence, often the name of a language.
+  | Code: (span: Span) -> (info: String) -> (value: String) -> Block
+  | Html: (span: Span) -> (value: String) -> Block
+  -- | A definition such as `[label]: url "title"`. Links have it filled in already.
+  | Definition: (span: Span) -> (label: String) -> (url: String) -> (title: Option String) -> Block
+
+data Item = { span: Span, children: List Block }
+
+data Inline
+  | Text: (span: Span) -> (value: String) -> Inline
+  | Emphasis: (span: Span) -> (children: List Inline) -> Inline
+  | Strong: (span: Span) -> (children: List Inline) -> Inline
+  | InlineCode: (span: Span) -> (value: String) -> Inline
+  -- | A line break that shows. Other line breaks are part of a `Text`.
+  | Break: (span: Span) -> Inline
+  | Link: (span: Span) -> (url: String) -> (title: Option String) -> (children: List Inline) -> Inline
+  | Image: (span: Span) -> (url: String) -> (title: Option String) -> (children: List Inline) -> Inline
+  | InlineHtml: (span: Span) -> (value: String) -> Inline
+
+block-span: Block -> Span
+block-span block = case block of
+  Paragraph span _ -> span
+  Heading span _ _ -> span
+  ThematicBreak span -> span
+  BlockQuote span _ -> span
+  BulletList span _ _ -> span
+  OrderedList span _ _ _ -> span
+  Code span _ _ -> span
+  Html span _ -> span
+  Definition span _ _ _ -> span
+
+inline-span: Inline -> Span
+inline-span inline = case inline of
+  Text span _ -> span
+  Emphasis span _ -> span
+  Strong span _ -> span
+  InlineCode span _ -> span
+  Break span -> span
+  Link span _ _ _ -> span
+  Image span _ _ _ -> span
+  InlineHtml span _ -> span
+
+-- | The text of inlines without what it looks like, for a title or for the name of an address.
+-- HTML isn't part of it.
+plain-text: List Inline -> String
+plain-text inlines = string/concat-all (list/reverse (texts inlines []))
+
+-- | The texts, with the last one first.
+texts: List Inline -> List String -> List String
+texts inlines done = case inlines of
+  [] -> done
+  inline : rest -> case inline of
+    Text _ value -> texts rest (value : done)
+    Emphasis _ children -> texts rest (texts children done)
+    Strong _ children -> texts rest (texts children done)
+    InlineCode _ value -> texts rest (value : done)
+    Break _ -> texts rest ("\n" : done)
+    Link _ _ _ children -> texts rest (texts children done)
+    Image _ _ _ children -> texts rest (texts children done)
+    InlineHtml _ _ -> texts rest done

@@ -1,0 +1,386 @@
+-- | The inlines of a paragraph or a heading.
+
+#![deny(undeclared-diverges)]
+
+import data/list as list
+import data/machine
+import data/nat as nat
+import data/option as option
+import data/string as string
+
+import text/markdown/code-span (Ticks, all-ticks, code-text, ticks-at)
+import text/markdown/emphasis (
+  Decoded, Escaped, Marks, Node, Plain, Run, Token, inlines, max-height
+)
+import text/markdown/reference (References)
+import text/markdown/reference as reference
+import text/markdown/scan (
+  Found, before-gaps, close-tag, code-after, code-before, destination, entity, find-any, is-control,
+  is-letter, is-punctuation, is-punctuation-code, is-space-code, is-word, label, open-tag, skip-run,
+  skip-spaces, starts-with, title, unescaped
+)
+import text/markdown/source (Content, after-ending, byte, later, slice, span-in)
+import text/markdown/tree (Break, Image, Inline, InlineCode, InlineHtml, Link, Text)
+
+export read
+
+-- | The inlines of a text, and what's left of `budget`. Links can take that many bytes from
+-- definitions. Without a limit, many links to one long definition would make a small document
+-- into a very large one.
+read: Content -> References -> (budget: Nat) -> (List Inline, Nat)
+read content references budget =
+  let
+    start = State
+      { tokens = [], size = 0, brackets = [], unlinked = 0, full = 0, ticks = None, missing = [], budget }
+    last = through content references content.end content.start start
+    (_, found) = inlines content (list/reverse last.tokens)
+  in (found, last.budget)
+
+-- | What has been read of a text. `tokens` and `brackets` have the last one first.
+data State =
+  { tokens: List Token
+  -- | How many tokens there are
+  , size: Nat
+  , brackets: List Bracket
+  -- | How many of the outer brackets can't start a link, because there's one in them already
+  , unlinked: Nat
+  -- | Brackets with fewer tokens before them than this have too many levels of inlines in them.
+  , full: Nat
+  -- | The backticks from here on, once there have been any
+  , ticks: Option (List Ticks)
+  -- | The ends of HTML that aren't in the rest of the text
+  , missing: List String
+  , budget: Nat
+  }
+
+-- | An opening bracket that hasn't been closed. `size` counts the tokens before it, and `depth`
+-- the brackets around it. `nested` is for one with another bracket in it.
+data Bracket = { image: Bool, start: Nat, size: Nat, depth: Nat, nested: Bool }
+
+through: Content -> References -> (end: Nat) -> (at: Nat) -> State -> State
+through content references end at state =
+  if at < end then
+    let next = skip-text content.source.bytes end at
+    in if at < next then through content references end next (with-token (Plain at next) state)
+       else case special content references at state of
+         (after, changed) ->
+           let next = later (at + 1) after
+           in through content references end next changed
+  else state
+
+-- | Skip text that can't be anything else.
+skip-text: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-text bytes end at =
+  if at < end then case byte bytes at of
+    10 -> at
+    13 -> at
+    38 -> at
+    42 -> at
+    60 -> at
+    91 -> at
+    92 -> at
+    93 -> at
+    95 -> at
+    96 -> at
+    _ -> skip-text bytes end (at + 1)
+  else at
+
+with-token: Token -> State -> State
+with-token token state = State { ..state, tokens = token : state.tokens, size = state.size + 1 }
+
+-- | Read a character that can start something, and return the place after what it does start.
+special: Content -> References -> (at: Nat) -> State -> (Nat, State)
+special content references at state = case byte content.source.bytes at of
+  10 -> line-ending content at state
+  13 -> line-ending content at state
+  38 -> case entity content.source.bytes content.end at of
+    Some (next, text) -> (next, with-token (Decoded at next text) state)
+    None -> as-text at (at + 1) state
+  60 -> angle content at state
+  91 -> open-bracket content at state
+  92 -> backslash content at state
+  93 -> close-bracket content references at state
+  96 -> backticks content at state
+  _ -> marks content at state
+
+as-text: (at: Nat) -> (next: Nat) -> State -> (Nat, State)
+as-text at next state = (next, with-token (Plain at next) state)
+
+-- | A line ending shows as a break if there are two spaces before it. White space before it
+-- isn't part of the text.
+line-ending: Content -> (at: Nat) -> State -> (Nat, State)
+line-ending content at state =
+  let
+    bytes = content.source.bytes
+    next = after-ending bytes at
+    start = case state.tokens of
+      Plain from until : _ | until == at -> before-gaps bytes from at
+      _ -> at
+    before = case state.tokens of
+      Plain from _ : rest | start < at ->
+        if from < start then State { ..state, tokens = Plain from start : rest }
+        else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
+      _ -> state
+    ending = if next == at + 1 && byte bytes at == 10 then Plain at next else Decoded at next "\n"
+    shows = start + 2 <= at && byte bytes (nat/saturating-sub at 1) == 32 && byte bytes (nat/saturating-sub at 2) == 32
+  in (next, with-token (if shows then Node 0 (Break (span-in content start next)) else ending) before)
+
+backslash: Content -> (at: Nat) -> State -> (Nat, State)
+backslash content at state =
+  let
+    bytes = content.source.bytes
+    b = if at + 1 < content.end then byte bytes (at + 1) else 0
+    next = after-ending bytes (at + 1)
+  in if is-punctuation b then (at + 2, with-token (Escaped at) state)
+     else if b == 10 || b == 13 then (next, with-token (Node 0 (Break (span-in content at next))) state)
+     else as-text at (at + 1) state
+
+backticks: Content -> (at: Nat) -> State -> (Nat, State)
+backticks content at state =
+  let
+    ticks = case state.ticks of
+      Some known -> known
+      None -> all-ticks content.source.bytes content.end at
+    (found, rest) = ticks-at at ticks
+    known = State { ..state, ticks = Some rest }
+  in case found of
+    Some run -> case run.close of
+      Some close ->
+        let
+          next = close + run.size
+          text = code-text content.source (at + run.size) close
+        in (next, with-token (Node 0 (InlineCode (span-in content at next) text)) known)
+      None -> as-text at (at + run.size) known
+    None -> as-text at (at + 1) known
+
+-- | Marks of emphasis. What's on either side of them says whether they can open and close it.
+marks: Content -> (at: Nat) -> State -> (Nat, State)
+marks content at state =
+  let
+    bytes = content.source.bytes
+    mark = byte bytes at
+    next = skip-run bytes mark content.end at
+    before = code-before bytes content.start at
+    after = code-after bytes content.end next
+    count = nat/saturating-sub next at
+    space-before = is-space-code before
+    space-after = is-space-code after
+    punctuation-before = is-punctuation-code before
+    punctuation-after = is-punctuation-code after
+    left = not space-after && (not punctuation-after || space-before || punctuation-before)
+    right = not space-before && (not punctuation-before || space-after || punctuation-after)
+    opens = left && (mark /= 95 || not right || punctuation-before)
+    closes = right && (mark /= 95 || not left || punctuation-after)
+  in if opens || closes then (next, with-token (Marks (Run { mark, start = at, count, size = count, opens, closes })) state)
+     else as-text at next state
+
+-- | An address or HTML in angle brackets.
+angle: Content -> (at: Nat) -> State -> (Nat, State)
+angle content at state =
+  let
+    source = content.source
+    end = content.end
+    linked close prefix =
+      let
+        address = slice source (at + 1) close
+        text = Text (span-in content (at + 1) close) address
+        link = Link (span-in content at (close + 1)) (string/concat-all [prefix, address]) None [text]
+      in (close + 1, with-token (Node 1 link) state)
+  in case uri-end source.bytes end (at + 1) of
+    Some close -> linked close ""
+    None -> case email-end source.bytes end (at + 1) of
+      Some close -> linked close "mailto:"
+      None -> case html-end source.bytes end at state.missing of
+        (Some next, missing) ->
+          let html = InlineHtml (span-in content at next) (slice source at next)
+          in (next, with-token (Node 0 html) (State { ..state, missing }))
+        (None, missing) -> as-text at (at + 1) (State { ..state, missing })
+
+-- | The place of the `>` after a URI with a scheme.
+uri-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
+uri-end bytes end at =
+  let
+    colon = skip-scheme bytes end at
+    close = skip-uri bytes end (colon + 1)
+  in if is-letter (byte bytes at) && at + 2 <= colon && colon <= at + 32 && byte bytes colon == 58
+       && close < end && byte bytes close == 62 then Some close
+     else None
+
+skip-scheme: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-scheme bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if is-word b || b == 43 || b == 45 || b == 46 then skip-scheme bytes end (at + 1) else at
+  else at
+
+skip-uri: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-uri bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if b == 32 || b == 60 || b == 62 || is-control b then at else skip-uri bytes end (at + 1)
+  else at
+
+-- | The place of the `>` after an email address, in the form that HTML has for one.
+email-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
+email-end bytes end at =
+  let mark = skip-local-part bytes end at
+  in if at < mark && mark < end && byte bytes mark == 64 then domain-end bytes end (mark + 1) else None
+
+skip-local-part: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-local-part bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if is-word b || list/elem b [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 47, 61, 63, 94, 95, 96, 123, 124, 125, 126]
+       then skip-local-part bytes end (at + 1)
+       else at
+  else at
+
+domain-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
+domain-end bytes end at =
+  if at < end then
+    let
+      next = skip-domain-label bytes end at
+      after = next + 1
+    in if at < next && next <= at + 63 && byte bytes at /= 45 && byte bytes (nat/saturating-sub next 1) /= 45 && next < end then
+         case byte bytes next of
+           62 -> Some next
+           46 -> if at < after then domain-end bytes end after else None
+           _ -> None
+       else None
+  else None
+
+skip-domain-label: Bytes -> (end: Nat) -> (at: Nat) -> Nat
+skip-domain-label bytes end at =
+  if at < end then
+    let b = byte bytes at
+    in if is-word b || b == 45 then skip-domain-label bytes end (at + 1) else at
+  else at
+
+-- | The place after the HTML that starts with the `<` at a place. `missing` has the ends that
+-- aren't in the rest of the text, so that each one is looked for once at most.
+html-end: Bytes -> (end: Nat) -> (at: Nat) -> (missing: List String) -> (Option Nat, List String)
+html-end bytes end at missing =
+  let
+    is-at text = starts-with bytes end at text
+    until text from =
+      if list/elem text missing then (None, missing)
+      else case find-any bytes end [text] from of
+        Some next -> (Some next, missing)
+        None -> (None, text : missing)
+  in case byte bytes (at + 1) of
+    33 ->
+      if is-at "<!-->" then (Some (at + 5), missing)
+      else if is-at "<!--->" then (Some (at + 6), missing)
+      else if is-at "<!--" then until "-->" (at + 4)
+      else if is-at "<![CDATA[" then until "]]>" (at + 9)
+      else if is-letter (byte bytes (at + 2)) then until ">" (at + 2)
+      else (None, missing)
+    63 -> until "?>" (at + 2)
+    47 -> (close-tag bytes end (at + 2), missing)
+    _ -> (open-tag bytes end (at + 1), missing)
+
+-- | An opening bracket is text until it turns out to be the start of a link or, after a `!`, of
+-- an image.
+open-bracket: Content -> (at: Nat) -> State -> (Nat, State)
+open-bracket content at state = case state.tokens of
+  Plain from until : rest | until == at && from < at && byte content.source.bytes (nat/saturating-sub at 1) == 33 ->
+    let
+      start = nat/saturating-sub at 1
+      before =
+        if from < start then State { ..state, tokens = Plain from start : rest }
+        else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
+    in with-bracket True start (at + 1) before
+  _ -> with-bracket False at (at + 1) state
+
+with-bracket: (image: Bool) -> (start: Nat) -> (next: Nat) -> State -> (Nat, State)
+with-bracket image start next state =
+  let
+    (depth, around) = case state.brackets of
+      [] -> (0, [])
+      outer : rest -> (outer.depth + 1, Bracket { ..outer, nested = True } : rest)
+    bracket = Bracket { image, start, size = state.size, depth, nested = False }
+  in (next, with-token (Plain start next) (State { ..state, brackets = bracket : around }))
+
+-- | A closing bracket makes a link or an image of what's after the last opening one, if there's
+-- a target for it.
+close-bracket: Content -> References -> (at: Nat) -> State -> (Nat, State)
+close-bracket content references at state = case state.brackets of
+  [] -> as-text at (at + 1) state
+  bracket : brackets ->
+    let closed = State { ..state, brackets, unlinked = if state.unlinked < bracket.depth then state.unlinked else bracket.depth }
+    in if (bracket.depth < state.unlinked && not bracket.image) || bracket.size < state.full then as-text at (at + 1) closed
+       else case link-target content references bracket at state.budget of
+         None -> as-text at (at + 1) closed
+         Some found ->
+           let
+             (inside, before) = taken (nat/saturating-sub state.size (bracket.size + 1)) state.tokens []
+             (height, children) = inlines content inside
+             span = span-in content bracket.start found.next
+             make = if bracket.image then Image else Link
+             done = State { ..closed, tokens = list/drop 1 before, size = bracket.size, budget = found.budget }
+           in if max-height <= height then as-text at (at + 1) (State { ..closed, full = state.size })
+              else
+                (found.next
+                , with-token (Node (height + 1) (make span found.url found.title children))
+                    (if bracket.image then done else State { ..done, unlinked = bracket.depth })
+                )
+
+-- | Take the last tokens, and put them in order.
+taken: (count: Nat) -> List Token -> List Token -> (List Token, List Token)
+taken count tokens after = case tokens of
+  token : before | 0 < count -> taken (nat/saturating-sub count 1) before (token : after)
+  _ -> (after, tokens)
+
+-- | What a link goes to, and the place after it.
+data Target = { next: Nat, url: String, title: Option String, budget: Nat }
+
+link-target: Content -> References -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
+link-target content references bracket at budget = case written-target content (at + 1) budget of
+  Some found -> Some found
+  None -> defined-target content references bracket (at + 1) budget
+
+-- | A target in parentheses, such as `(url "title")`.
+written-target: Content -> (at: Nat) -> (budget: Nat) -> Option Target
+written-target content at budget =
+  let
+    source = content.source
+    bytes = source.bytes
+    end = content.end
+    start = skip-spaces bytes end (at + 1)
+  in if end <= start || byte bytes at /= 40 then None
+     else if byte bytes start == 41 then Some (Target { next = start + 1, url = "", title = None, budget })
+     else do
+       url <-? destination bytes end start
+       let
+         gap = skip-spaces bytes end url.next
+         named = if url.next < gap && gap < end then title bytes end gap else None
+         last = case named of
+           Some found -> skip-spaces bytes end found.next
+           None -> gap
+         text = option/map (\found -> unescaped source found.start found.end) named
+       if last < end && byte bytes last == 41 then
+         Some (Target { next = last + 1, url = unescaped source url.start url.end, title = text, budget })
+         else None
+
+-- | A target that has a definition. The label comes after the bracket, as in `[text][label]`,
+-- or it's the text in the bracket, which can have `[]` after it.
+defined-target: Content -> References -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
+defined-target content references bracket at budget =
+  let
+    source = content.source
+    bytes = source.bytes
+    end = content.end
+    text = Found { start = bracket.start + (if bracket.image then 2 else 1), end = nat/saturating-sub at 1, next = at }
+  in do
+    found <-? case (if at < end then label bytes end at else None) of
+      Some after -> Some after
+      None ->
+        if bracket.nested then None
+        else if at + 1 < end && byte bytes at == 91 && byte bytes (at + 1) == 93 then Some (Found { ..text, next = at + 2 })
+        else Some text
+    reference <-? reference/find source found.start found.end references
+    let size = string/byte-length reference.url + maybe 0 string/byte-length reference.title
+    if size <= budget then
+      Some (Target
+        { next = found.next, url = reference.url, title = reference.title, budget = nat/saturating-sub budget size })
+      else None
