@@ -12,7 +12,7 @@ import data/string as string
 import text/markdown/scan (is-space, is-word, letter, skip-one, starts-with)
 import text/markdown/source (byte, count-while)
 
-export push-escaped, escape, address, is-safe, filtered
+export push-escaped, escape, address, attribute, is-safe, filtered
 
 -- | Add a text with the characters escaped that mean something in HTML.
 push-escaped: Builder %1 -> String -> Builder
@@ -31,12 +31,16 @@ escaped bytes at = case byte bytes at of
   60 -> "&lt;"
   _ -> "&gt;"
 
--- | An address for an attribute. Characters that a URL can't have are percent-encoded.
+-- | An attribute of a tag, with a space before it. Its value can be any text.
+attribute: (name: String) -> (value: String) -> String
+attribute name value = string/concat-all [" ", name, "=\"", escape value, "\""]
+
+-- | An address with the characters percent-encoded that a URL can't have.
 address: String -> String
 address url = sb-finish (replaced can-stay encoded url (sb-new ()))
 
 can-stay: U8 -> Bool
-can-stay b = is-word b || (35 <= b && b <= 47 && b /= 38) || (case b of
+can-stay b = is-word b || (35 <= b && b <= 47) || (case b of
   33 -> True
   58 -> True
   59 -> True
@@ -49,13 +53,11 @@ can-stay b = is-word b || (35 <= b && b <= 47 && b /= 38) || (case b of
 
 encoded: Bytes -> (at: Nat) -> String
 encoded bytes at =
-  if byte bytes at == 38 then "&amp;"
-  else
-    let
-      digits = "0123456789ABCDEF"
-      code = u32-to-nat (u8-to-u32 (byte bytes at))
-      digit-of value = string/slice-bytes digits value (value + 1)
-    in string/concat-all ["%", digit-of (code / 16), digit-of (code % 16)]
+  let
+    digits = "0123456789ABCDEF"
+    code = u32-to-nat (u8-to-u32 (byte bytes at))
+    digit-of value = string/slice-bytes digits value (value + 1)
+  in string/concat-all ["%", digit-of (code / 16), digit-of (code % 16)]
 
 -- | Add a text with something else in place of each byte that can't stay as it is. `other` has the
 -- text for the one at a place.

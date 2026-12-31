@@ -7,7 +7,7 @@ import data/string (sb-finish, sb-new, sb-push-strs)
 import data/string as string
 import text/show
 
-import text/markdown/escape (address, escape, filtered, is-safe)
+import text/markdown/escape (address, attribute, escape, filtered, is-safe)
 import text/markdown/map as map
 import text/markdown/output (Note, Output, back-links, push, push-all, push-line, push-text, refer)
 import text/markdown/output as output
@@ -97,7 +97,7 @@ tags trust block = case block of
   BlockQuote _ _ -> ("<blockquote>\n", "</blockquote>\n")
   BulletList _ _ _ -> ("<ul>\n", "</ul>\n")
   OrderedList _ 1 _ _ -> ("<ol>\n", "</ol>\n")
-  OrderedList _ start _ _ -> (string/concat-all ["<ol start=\"", show start, "\">\n"], "</ol>\n")
+  OrderedList _ start _ _ -> (string/concat-all ["<ol", attribute "start" (show start), ">\n"], "</ol>\n")
   Code _ info _ -> (open-code (language info), "</code></pre>\n")
   Html _ _ -> if shows-html trust then ("", "") else ("<p>", "</p>\n")
   Table _ _ _ _ -> ("<table>\n", "</table>\n")
@@ -106,10 +106,9 @@ tags trust block = case block of
   FrontMatter _ _ _ -> ("", "")
 
 open-code: (name: String) -> String
-open-code name = case name of
-  "" -> "<pre><code>"
-  _ | string/has-prefix "language-" name -> string/concat-all ["<pre><code class=\"", escape name, "\">"]
-  _ -> string/concat-all ["<pre><code class=\"language-", escape name, "\">"]
+open-code name =
+  let class = if string/has-prefix "language-" name then name else string/concat "language-" name
+  in if name == "" then "<pre><code>" else string/concat-all ["<pre><code", attribute "class" class, ">"]
 
 shows-html: Trust -> Bool
 shows-html trust = case trust of
@@ -203,11 +202,11 @@ inline-tags trust child = case child of
   InlineCode _ _ -> ("<code>", "</code>")
   Break _ -> ("", "<br />\n")
   Link _ url title _ ->
-    if can-show trust url then (string/concat-all ["<a href=\"", address url, "\"", title-attribute title, ">"], "</a>")
+    if can-show trust url then (string/concat-all ["<a", attribute "href" (address url), title-attribute title, ">"], "</a>")
     else ("", "")
   Image _ url title _ ->
     if can-show trust url then
-      (string/concat-all ["<img src=\"", address url, "\" alt=\""], string/concat-all ["\"", title-attribute title, " />"])
+      (string/concat-all ["<img", attribute "src" (address url), " alt=\""], string/concat-all ["\"", title-attribute title, " />"])
     else ("", "")
   InlineHtml _ _ -> ("", "")
   FootnoteReference _ _ -> ("", "")
@@ -227,9 +226,7 @@ inside-inline how child out = case child of
   FootnoteReference _ label -> refer label out
 
 title-attribute: Option String -> String
-title-attribute title = case title of
-  Some text -> string/concat-all [" title=\"", escape text, "\""]
-  None -> ""
+title-attribute title = maybe "" (attribute "title") title
 
 can-show: Trust -> (url: String) -> Bool
 can-show trust url = case trust of
@@ -301,7 +298,7 @@ in-order how contents out = case contents of
 
 footnote: Content -> Output %1 -> Output
 footnote found out =
-  let start = push-all out ["<li id=\"fn-", address found.note.label, "\">\n"]
+  let start = push-all out ["<li", attribute "id" (string/concat "fn-" (address found.note.label)), ">\n"]
   in push (in-footnote found start) "</li>\n"
 
 -- | What's in a footnote, and the links back to the text. They go into the last paragraph.

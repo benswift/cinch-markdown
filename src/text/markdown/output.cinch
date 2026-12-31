@@ -7,7 +7,7 @@ import data/string (Builder, sb-new, sb-push-line, sb-push-str, sb-push-strs)
 import data/string as string
 import text/show
 
-import text/markdown/escape (address, escape, push-escaped)
+import text/markdown/escape (address, attribute, push-escaped)
 import text/markdown/map (Map)
 import text/markdown/map as map
 import text/markdown/tree (Block, FootnoteDefinition)
@@ -68,7 +68,7 @@ push-text out text = case out of
 refer: (label: String) -> Output %1 -> Output
 refer label out = case out of
   Output { html, notes, count, waiting } -> case map/lookup label notes of
-    None -> Output { html = sb-push-strs html ["[^", escape label, "]"], notes, count, waiting }
+    None -> Output { html = push-escaped html (string/concat-all ["[^", label, "]"]), notes, count, waiting }
     Some note ->
       let
         is-new = note.number == 0
@@ -76,8 +76,8 @@ refer label out = case out of
         known = Note { ..note, number, uses = note.uses + 1 }
         name = address label
         texts =
-          ["<sup class=\"footnote-ref\"><a href=\"#fn-", name, "\" id=\"fnref-", name, suffix known.uses
-          , "\" data-footnote-ref>", show number, "</a></sup>"
+          ["<sup class=\"footnote-ref\"><a", attribute "href" (string/concat "#fn-" name)
+          , attribute "id" (string/concat-all ["fnref-", name, suffix known.uses]), " data-footnote-ref>", show number, "</a></sup>"
           ]
       in Output
         { html = sb-push-strs html texts
@@ -104,8 +104,8 @@ links-from name note uses use html =
       number = string/concat-all [show note, suffix use]
       again = if use == 1 then [] else ["<sup class=\"footnote-ref\">", show use, "</sup>"]
       start =
-        [if use == 1 then "" else " ", "<a href=\"#fnref-", name, suffix use
-        , "\" class=\"footnote-backref\" data-footnote-backref data-footnote-backref-idx=\"", number
+        [if use == 1 then "" else " ", "<a", attribute "href" (string/concat-all ["#fnref-", name, suffix use])
+        , " class=\"footnote-backref\" data-footnote-backref data-footnote-backref-idx=\"", number
         , "\" aria-label=\"Back to reference ", number, "\">↩"
         ]
     in links-from name note uses (use + 1) (sb-push-str (sb-push-strs (sb-push-strs html start) again) "</a>")
