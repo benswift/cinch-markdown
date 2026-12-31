@@ -15,45 +15,38 @@ import text/markdown/scan (
 )
 import text/markdown/source (Source, byte, slice)
 
-export Reference (..), References, none, add, find, add-note, find-note
+export References, none, add, find, add-note, find-note
 export Definition (..), definition, note
 
--- | What a label stands for. A footnote has no `url`.
-data Reference = { label: String, url: String, title: Option String }
-
--- | The keys are what `name-of` gives for the labels.
-data References = { links: Map String Reference, notes: Map String Reference }
+-- | The keys are what `name-of` gives for the labels. A footnote only has its label here.
+data References = { links: Map String Definition, notes: Map String String }
 
 none: References
 none = References { links = map/empty, notes = map/empty }
 
 -- | Add what a label stands for, unless it has been defined before.
 add: Definition -> References -> References
-add found references =
-  let reference = Reference { label = found.label, url = found.url, title = found.title }
-  in References { ..references, links = with-first reference references.links }
+add found references = References { ..references, links = with-first found.label found references.links }
 
 add-note: (label: String) -> References -> References
-add-note label references =
-  let reference = Reference { label, url = "", title = None }
-  in References { ..references, notes = with-first reference references.notes }
+add-note label references = References { ..references, notes = with-first label label references.notes }
 
-with-first: Reference -> Map String Reference -> Map String Reference
-with-first reference known =
-  let name = name-of reference.label
+with-first: forall a. (label: String) -> a -> Map String a -> Map String a
+with-first label value known =
+  let name = name-of label
   in case map/lookup name known of
     Some _ -> known
-    None -> map/insert name reference known
+    None -> map/insert name value known
 
 -- | What the label of a link in a text stands for.
-find: Source -> (start: Nat) -> (end: Nat) -> References -> Option Reference
+find: Source -> (start: Nat) -> (end: Nat) -> References -> Option Definition
 find source start end references = find-in references.links source start end
 
--- | What the label of a footnote in a text stands for.
-find-note: Source -> (start: Nat) -> (end: Nat) -> References -> Option Reference
+-- | The label that the definition of a footnote has, for one in a text.
+find-note: Source -> (start: Nat) -> (end: Nat) -> References -> Option String
 find-note source start end references = find-in references.notes source start end
 
-find-in: Map String Reference -> Source -> (start: Nat) -> (end: Nat) -> Option Reference
+find-in: forall a. Map String a -> Source -> (start: Nat) -> (end: Nat) -> Option a
 find-in known source start end =
   if map/is-empty known then None else map/lookup (name-of (slice source start end)) known
 

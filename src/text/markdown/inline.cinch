@@ -364,10 +364,10 @@ footnote references content bracket at state =
     found = if byte content.source.bytes (start + 1) == 94 then reference/find-note content.source (start + 2) at references else None
   in case found of
     None -> as-text at (at + 1) state
-    Some note ->
+    Some label ->
       let
         (_, before) = taken bracket.start state.tokens []
-        node = Node 0 (FootnoteReference (span-in content start (at + 1)) note.label)
+        node = Node 0 (FootnoteReference (span-in content start (at + 1)) label)
         cleared = State { ..state, tokens = before }
       in (at + 1, with-token node (if bracket.image then with-token (Plain bracket.start start) cleared else cleared))
 
