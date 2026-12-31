@@ -10,9 +10,10 @@ import data/string as string
 
 import text/markdown/tree (Span)
 
-export Source (..), new, start-of, byte, byte-at, to-word, from-word, slice
+export Source (..), new, start-of, byte, count-while, slice
 export Piece (..), add, together
-export Content (..), Origin (..), content, span-in, line-limit, after-ending, later
+export Content (..), Origin (..), content, span-in, is-in-line, line-limit, after-ending, next-line,
+  later
 
 -- | A text. `slice` cuts parts from the `String` without checking them, and the parser reads
 -- the bytes. It's `plain` if it has no NUL and no carriage return, which `slice` replaces.
@@ -20,15 +21,10 @@ data Source = { text: String, bytes: Bytes, plain: Bool }
 
 new: String -> Source
 new text =
-  let bytes = string/to-bytes text
-  in Source { text, bytes, plain = is-plain bytes (bytes/len-i64 bytes) 0 }
-
-is-plain: Bytes -> (end: I64) -> (at: I64) -> Bool
-is-plain bytes end at =
-  if at < end then
-    let b = byte-at bytes at
-    in b /= 0 && b /= 13 && is-plain bytes end (wrapping-add-i64 at 1)
-  else True
+  let
+    bytes = string/to-bytes text
+    size = bytes/len bytes
+  in Source { text, bytes, plain = count-while (\b -> b /= 0 && b /= 13) bytes size 0 == size }
 
 -- | Where the text starts, after the byte order mark that there can be.
 start-of: Source -> Nat
@@ -40,17 +36,36 @@ start-of source =
 byte: Bytes -> Nat -> U8
 byte bytes at = if at < bytes/len bytes then bytes/get-u8 bytes at else 0
 
--- | The same for a place that's an `I64`. A step from one byte to the next takes about a
--- quarter of the time then, so it's for the loops that go over all of a text.
-#[inline(always)]
-byte-at: Bytes -> I64 -> U8
-byte-at bytes at = if 0 <= at && at < bytes/len-i64 bytes then bytes/get-u8-at bytes at else 0
+-- | How many bytes from a place on pass a test. `end` isn't after the end of the text. The
+-- library's searches are `#[diverges]`, so a task couldn't call them.
+--
+-- The test can't use a local name, as in `\b -> b == wanted`.
+-- workaround: two-functions-named-parameter
+count-while: (test: U8 -> Bool) -> Bytes -> (end: Nat) -> (at: Nat) -> Nat
+count-while test bytes end at =
+  if at < end && end <= bytes/len bytes then
+    let
+      start = nat/to-i64 at
+      limit = nat/to-i64 end
+      place = place-after test bytes limit start start
+      stop = nat/from-i64 place
+    in stop - at
+  else 0
 
-to-word: Nat -> I64
-to-word at = if at <= 9223372036854775807 then nat/to-i64 at else 0
+-- | The place after them, in machine words. A step from one byte to the next takes about a
+-- quarter of the time then.
+place-after:
+  (0 <= start, start <= at, end <= bytes/len-i64 bytes) =>
+  (test: U8 -> Bool) -> (bytes: Bytes) -> (end: I64) -> (start: I64) -> (at: I64) -> { place: I64 | start <= place }
+place-after test bytes end start at =
+  if at < end && test (bytes/get-u8-at bytes at) then place-after test bytes end start (wrapping-add-i64 at 1)
+  else at
 
-from-word: I64 -> Nat
-from-word at = if 0 <= at then nat/from-i64 at else 0
+-- | The larger number, with proof that it's at least the first. A loop that goes on from there can
+-- be proved to end. The second number has to be a name.
+-- workaround: step-from-a-call-in-an-argument
+later: (floor: Nat) -> Nat -> { place: Nat | floor <= place }
+later floor at = if floor <= at then at else floor
 
 -- | A part of the text, with a line feed for each line ending and, as the CommonMark spec says,
 -- U+FFFD for each NUL.
@@ -68,10 +83,6 @@ replaced source start at end parts =
       in replaced source (at + 1) (at + 1) end (ending : string/slice-bytes source.text start at : parts)
     _ -> replaced source start (at + 1) end parts
   else string/slice-bytes source.text start end : parts
-
--- | The larger number, with proof that it's at least the first.
-later: (floor: Nat) -> Nat -> { r: Nat | floor <= r }
-later floor at = if floor <= at then at else floor
 
 -- | What the text of a block is put together from.
 data Piece
@@ -165,18 +176,16 @@ span-in content start end =
 
 -- | The place of the next line ending, or the end of the text.
 line-limit: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-line-limit bytes end at = from-word (ending-from bytes (to-word end) (to-word at))
+line-limit bytes end at = at + count-while is-in-line bytes end at
 
-ending-from: Bytes -> (end: I64) -> (at: I64) -> I64
-ending-from bytes end at =
-  if at < end then
-    let b = byte-at bytes at
-    in if b == 10 || b == 13 then at else ending-from bytes end (wrapping-add-i64 at 1)
-  else at
+-- | Whether a byte isn't part of a line ending.
+is-in-line: U8 -> Bool
+is-in-line b = b /= 10 && b /= 13
 
 -- | The place after a line ending. A carriage return and a line feed are one.
-after-ending: Bytes -> (at: Nat) -> Nat
-after-ending bytes at = case byte bytes at of
-  10 -> at + 1
-  13 -> if byte bytes (at + 1) == 10 then at + 2 else at + 1
-  _ -> at
+after-ending: Bytes -> (at: Nat) -> { next: Nat | at < next }
+after-ending bytes at = if byte bytes at == 13 && byte bytes (at + 1) == 10 then at + 2 else at + 1
+
+-- | The start of the line after the one that ends at `limit`, or the end of the text.
+next-line: (at < end, at <= limit) => Bytes -> (end: Nat) -> (at: Nat) -> (limit: Nat) -> { next: Nat | at < next }
+next-line bytes end at limit = if limit < end then after-ending bytes limit else end

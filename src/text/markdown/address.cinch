@@ -12,9 +12,11 @@ import data/nat as nat
 import data/string as string
 import data/unicode as unicode
 
-import text/markdown/scan (code-after, is-letter, is-space, is-space-code, is-word, starts-with)
+import text/markdown/scan (
+  before-while, code-after, is-letter, is-space, is-space-code, is-word, starts-with
+)
 import text/markdown/source (
-  Content, Piece, byte, byte-at, from-word, slice, span-in, to-word, together
+  Content, Piece, byte, count-while, slice, span-in, together
 )
 import text/markdown/source as source
 import text/markdown/tree (Inline, Link, Span, Text)
@@ -28,7 +30,7 @@ data Address = { start: Nat, end: Nat, prefix: String }
 is-web-mark: Bytes -> (at: Nat) -> Bool
 is-web-mark bytes at = case byte bytes at of
   58 -> byte bytes (at + 1) == 47 && byte bytes (at + 2) == 47
-  46 -> 3 <= at && starts-with bytes at (nat/saturating-sub at 3) "www"
+  46 -> 3 <= at && starts-with bytes at (at - 3) "www"
   _ -> False
 
 -- | The web address around such a mark. It can't start before `floor`, and `before` is the byte
@@ -36,7 +38,7 @@ is-web-mark bytes at = case byte bytes at of
 web-address: Bytes -> (before: U8) -> (floor: Nat) -> (end: Nat) -> (at: Nat) -> Option Address
 web-address bytes before floor end at =
   if byte bytes at == 58 then
-    let start = before-letters bytes floor at
+    let start = before-while is-letter bytes floor at
     in if list/any (is-scheme start) ["http", "https", "ftp"] && can-start-domain (byte bytes (at + 3)) then
          web start (at + 3) ""
        else None
@@ -50,7 +52,7 @@ web-address bytes before floor end at =
     web start host prefix = do
       after <-? domain-end bytes end host host 2 0
       if host < after then
-        let last = trimmed bytes start (skip-address bytes end after)
+        let last = trimmed bytes start (after + count-while is-address-byte bytes end after)
         in Some (Address { start, end = last, prefix })
         else None
 
@@ -60,10 +62,6 @@ can-start-domain b = is-word b || 128 <= b
 -- | What can come before `www.`: white space, or a mark of emphasis or a bracket.
 can-come-before: U8 -> Bool
 can-come-before b = is-space b || b == 40 || b == 42 || b == 91 || b == 95 || b == 126
-
-before-letters: Bytes -> (floor: Nat) -> (at: Nat) -> Nat
-before-letters bytes floor at =
-  if floor < at then (if is-letter (byte bytes (at - 1)) then before-letters bytes floor (at - 1) else at) else at
 
 -- | The end of a domain. There can't be an underscore in the last two of its parts, and `clear`
 -- counts the parts that have ended since there was one. With more than ten periods there can
@@ -87,12 +85,8 @@ is-host-code code = not (is-space-code code) && (case char/from-u32 code of
   Some found -> not (unicode/is-punct found)
   None -> False)
 
-skip-address: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-address bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-space b || b == 60 then at else skip-address bytes end (at + 1)
-  else at
+is-address-byte: U8 -> Bool
+is-address-byte b = not (is-space b || b == 60)
 
 -- | The end of an address without the punctuation after it, which is part of the text. That's a
 -- bracket if more of them close than open, and a reference such as `&copy;`.
@@ -116,31 +110,25 @@ without-marks bytes start round square end =
     41 -> if 0 < round then without-marks bytes start (round - 1) square (end - 1) else end
     93 -> if 0 < square then without-marks bytes start round (square - 1) (end - 1) else end
     59 ->
-      let
-        name = before-words bytes start (end - 1)
-        mark = nat/saturating-sub name 1
-      in if start < name && name + 1 < end && byte bytes mark == 38 && mark < end then
-           without-marks bytes start round square mark
+      let name = before-while is-word bytes start (end - 1)
+      in if start < name && name + 1 < end && byte bytes (name - 1) == 38 then
+           without-marks bytes start round square (name - 1)
          else without-marks bytes start round square (end - 1)
     b ->
       if list/elem b [33, 34, 39, 42, 44, 46, 58, 63, 95, 126] then without-marks bytes start round square (end - 1)
       else end
   else end
 
-before-words: Bytes -> (floor: Nat) -> (at: Nat) -> Nat
-before-words bytes floor at =
-  if floor < at then (if is-word (byte bytes (at - 1)) then before-words bytes floor (at - 1) else at) else at
-
 -- | The email address around an `@`. It can have `mailto:` or `xmpp:` before it.
 mail-address: Bytes -> (floor: Nat) -> (end: Nat) -> (at: Nat) -> Option Address
 mail-address bytes floor end at =
-  let start = before-name bytes floor at
+  let start = before-while is-name-byte bytes floor at
   in if start == at || byte bytes (at + 1) == 46 then None
      else do
        last <-? domain-of-mail bytes end (at + 1) 0
        if follows start "mailto:" then Some (Address { start = nat/saturating-sub start 7, end = last, prefix = "" })
          else if follows start "xmpp:" then
-           let resource = if byte bytes last == 47 then trimmed bytes start (skip-resource bytes end last) else last
+           let resource = if byte bytes last == 47 then trimmed bytes start (last + count-while is-resource-byte bytes end last) else last
            in Some (Address { start = nat/saturating-sub start 5, end = resource, prefix = "" })
          else Some (Address { start, end = last, prefix = "mailto:" })
   where
@@ -149,12 +137,8 @@ mail-address bytes floor end at =
       in floor <= from && starts-with bytes start from scheme
            && (from == floor || not (is-word (byte bytes (nat/saturating-sub from 1))))
 
-before-name: Bytes -> (floor: Nat) -> (at: Nat) -> Nat
-before-name bytes floor at =
-  if floor < at then
-    let b = byte bytes (at - 1)
-    in if is-word b || b == 43 || b == 45 || b == 46 || b == 95 then before-name bytes floor (at - 1) else at
-  else at
+is-name-byte: U8 -> Bool
+is-name-byte b = is-word b || b == 43 || b == 45 || b == 46 || b == 95
 
 -- | The end of the domain in an email address. It has a period and ends with a letter, which
 -- `package@1.2.3` doesn't.
@@ -172,13 +156,9 @@ domain-of-mail-to: Bytes -> (at: Nat) -> (periods: Nat) -> Option Nat
 domain-of-mail-to bytes at periods =
   if 0 < periods && is-letter (byte bytes (nat/saturating-sub at 1)) then Some at else None
 
--- | Skip what can come after the domain in an XMPP address, such as `/room@example.com`.
-skip-resource: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-resource bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-word b || (45 <= b && b <= 47) || b == 64 || b == 95 then skip-resource bytes end (at + 1) else at
-  else at
+-- | What can come after the domain in an XMPP address, such as `/room@example.com`.
+is-resource-byte: U8 -> Bool
+is-resource-byte b = is-word b || (45 <= b && b <= 47) || b == 64 || b == 95
 
 -- | The first address in a text from a place on.
 next-address: Content -> (before: U8) -> (floor: Nat) -> (end: Nat) -> (at: Nat) -> Option Address
@@ -186,7 +166,8 @@ next-address text before floor end at =
   if at < end then
     let
       bytes = text.source.bytes
-      mark = from-word (until-mark bytes (to-word end) (to-word at))
+      size = count-while is-unmarked bytes end at
+      mark = at + size
       found =
         if end <= mark then None
         else if byte bytes mark == 64 then mail-address bytes floor end mark
@@ -194,18 +175,12 @@ next-address text before floor end at =
         else None
     in case found of
       Some address -> Some address
-      None -> if at <= mark then next-address text before floor end (mark + 1) else None
+      None -> next-address text before floor end (mark + 1)
   else None
 
--- | Go to the next character that every address of some kind has.
-until-mark: Bytes -> (end: I64) -> (at: I64) -> I64
-until-mark bytes end at =
-  if at < end then case byte-at bytes at of
-    46 -> at
-    58 -> at
-    64 -> at
-    _ -> until-mark bytes end (wrapping-add-i64 at 1)
-  else at
+-- | Whether a character isn't a `.`, a `:` or an `@`. Every address has one of those.
+is-unmarked: U8 -> Bool
+is-unmarked b = b /= 46 && b /= 58 && b /= 64
 
 -- | Whether a character is in the document as it is. An escape such as `http\://` keeps a web
 -- address from being a link. GitHub makes one of an email address all the same.
@@ -234,10 +209,10 @@ with-links content start end pieces done =
 has-mark: Bytes -> (end: Nat) -> (at: Nat) -> Bool
 has-mark bytes end at =
   if at < end then
-    let mark = from-word (until-mark bytes (to-word end) (to-word at))
-    in if at <= mark && mark < end then
-         byte bytes mark == 64 || is-web-mark bytes mark || has-mark bytes end (mark + 1)
-       else False
+    let
+      size = count-while is-unmarked bytes end at
+      mark = at + size
+    in mark < end && (byte bytes mark == 64 || is-web-mark bytes mark || has-mark bytes end (mark + 1))
   else False
 
 -- | Add the text up to an address, a link for that, and the rest. The text goes from `at` to

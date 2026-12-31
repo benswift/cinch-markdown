@@ -18,12 +18,12 @@ import text/markdown/options (Options)
 import text/markdown/reference (References)
 import text/markdown/reference as reference
 import text/markdown/scan (
-  Found, before-gaps, before-run, close-tag, code-after, code-before, destination, entity, find-any,
-  is-control, is-letter, is-punctuation, is-punctuation-code, is-space-code, is-word, label,
-  open-tag, skip-run, skip-spaces, skip-until, starts-with, title, unescaped
+  Found, before-gaps, before-while, close-tag, code-after, code-before, count-run, destination,
+  entity, find-any, is-control, is-letter, is-punctuation, is-punctuation-code, is-space-code,
+  is-word, label, open-tag, skip-spaces, skip-until, starts-with, title, unescaped
 )
 import text/markdown/source (
-  Content, after-ending, byte, byte-at, from-word, later, slice, span-in, to-word
+  Content, after-ending, byte, count-while, later, slice, span-in
 )
 import text/markdown/tree (
   Break, FootnoteReference, Image, Inline, InlineCode, InlineHtml, Link, Text
@@ -80,34 +80,33 @@ skip-text: Options -> Bytes -> (end: Nat) -> (at: Nat) -> Nat
 skip-text options bytes end at =
   if at < end then
     let
-      next = from-word (until-special bytes (to-word end) (to-word at))
+      size = count-while is-plain bytes end at
+      next = at + size
       is-text = case byte bytes next of
         46 -> not (options.autolinks && is-web-mark bytes next)
         58 -> not (options.autolinks && is-web-mark bytes next)
         126 -> not options.strikethrough
         _ -> False
-    in if is-text && at <= next then skip-text options bytes end (next + 1) else next
+    in if is-text then skip-text options bytes end (next + 1) else next
   else at
 
--- | Go to the next character that can start something.
-until-special: Bytes -> (end: I64) -> (at: I64) -> I64
-until-special bytes end at =
-  if at < end then case byte-at bytes at of
-    10 -> at
-    13 -> at
-    38 -> at
-    42 -> at
-    46 -> at
-    58 -> at
-    60 -> at
-    91 -> at
-    92 -> at
-    93 -> at
-    95 -> at
-    96 -> at
-    126 -> at
-    _ -> until-special bytes end (wrapping-add-i64 at 1)
-  else at
+-- | Whether a character can't start anything.
+is-plain: U8 -> Bool
+is-plain b = case b of
+  10 -> False
+  13 -> False
+  38 -> False
+  42 -> False
+  46 -> False
+  58 -> False
+  60 -> False
+  91 -> False
+  92 -> False
+  93 -> False
+  95 -> False
+  96 -> False
+  126 -> False
+  _ -> True
 
 with-token: Token -> State -> State
 with-token token state = State { ..state, tokens = token : state.tokens, size = state.size + 1 }
@@ -147,7 +146,7 @@ line-ending content at state =
         if from < start then State { ..state, tokens = Plain from start : rest }
         else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
       _ -> state
-    shows = start + 2 <= at && byte bytes (nat/saturating-sub at 1) == 32 && byte bytes (nat/saturating-sub at 2) == 32
+    shows = start + 2 <= at && byte bytes (at - 1) == 32 && byte bytes (at - 2) == 32
   in (next, with-token (if shows then Node 0 (Break (span-in content start next)) else Plain at next) before)
 
 backslash: Content -> (at: Nat) -> State -> (Nat, State)
@@ -164,10 +163,10 @@ backticks: Content -> (at: Nat) -> State -> (Nat, State)
 backticks content at state =
   let
     bytes = content.source.bytes
-    after = skip-run bytes 96 content.end at
-    size = nat/saturating-sub after at
+    size = count-while (_ == 96) bytes content.end at
+    after = at + size
     close = skip-until bytes 96 content.end after
-  in if skip-run bytes 96 content.end close == close + size then code content at size close state
+  in if count-while (_ == 96) bytes content.end close == size then code content at size close state
      else
        let
          ticks = case state.ticks of
@@ -195,11 +194,11 @@ marks tildes content at state =
   let
     bytes = content.source.bytes
     mark = byte bytes at
-    next = skip-run bytes mark content.end at
+    count = count-run bytes mark content.end at
+    next = at + count
     skips = tildes && mark /= 126
-    before = code-before bytes content.start (if skips then before-run bytes 126 content.start at else at)
-    after = code-after bytes content.end (if skips then skip-run bytes 126 content.end next else next)
-    count = nat/saturating-sub next at
+    before = code-before bytes content.start (if skips then before-while (_ == 126) bytes content.start at else at)
+    after = code-after bytes content.end (if skips then next + count-while (_ == 126) bytes content.end next else next)
     space-before = is-space-code before
     space-after = is-space-code after
     punctuation-before = is-punctuation-code before
@@ -256,65 +255,47 @@ angle content at state =
 uri-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
 uri-end bytes end at =
   let
-    colon = skip-scheme bytes end at
-    close = skip-uri bytes end (colon + 1)
-  in if is-letter (byte bytes at) && at + 2 <= colon && colon <= at + 32 && byte bytes colon == 58
+    size = count-while is-scheme-byte bytes end at
+    colon = at + size
+    close = colon + 1 + count-while is-uri-byte bytes end (colon + 1)
+  in if is-letter (byte bytes at) && 2 <= size && size <= 32 && byte bytes colon == 58
        && close < end && byte bytes close == 62 then Some close
      else None
 
-skip-scheme: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-scheme bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-word b || b == 43 || b == 45 || b == 46 then skip-scheme bytes end (at + 1) else at
-  else at
+is-scheme-byte: U8 -> Bool
+is-scheme-byte b = is-word b || b == 43 || b == 45 || b == 46
 
-skip-uri: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-uri bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if b == 32 || b == 60 || b == 62 || is-control b then at else skip-uri bytes end (at + 1)
-  else at
+is-uri-byte: U8 -> Bool
+is-uri-byte b = not (b == 32 || b == 60 || b == 62 || is-control b)
 
 -- | The place of the `>` after an email address, in the form that HTML has for one.
 email-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
 email-end bytes end at =
-  let mark = skip-local-part bytes end at
+  let mark = at + count-while is-local-byte bytes end at
   in if at < mark && mark < end && byte bytes mark == 64 then domain-end bytes end (mark + 1) else None
 
-skip-local-part: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-local-part bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-word b || is-local-mark b then skip-local-part bytes end (at + 1) else at
-  else at
-
--- | One of the characters other than letters and digits that can come before the `@`.
-is-local-mark: U8 -> Bool
-is-local-mark b =
-  b == 33 || (35 <= b && b <= 39) || b == 42 || b == 43 || (45 <= b && b <= 47) || b == 61 || b == 63
+-- | One of the characters that can come before the `@`.
+is-local-byte: U8 -> Bool
+is-local-byte b =
+  is-word b || b == 33 || (35 <= b && b <= 39) || b == 42 || b == 43 || (45 <= b && b <= 47) || b == 61 || b == 63
     || (94 <= b && b <= 96) || (123 <= b && b <= 126)
 
 domain-end: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
 domain-end bytes end at =
   if at < end then
     let
-      next = skip-domain-label bytes end at
-      after = next + 1
-    in if at < next && next <= at + 63 && byte bytes at /= 45 && byte bytes (nat/saturating-sub next 1) /= 45 && next < end then
+      size = count-while is-domain-byte bytes end at
+      next = at + size
+    in if 0 < size && size <= 63 && byte bytes at /= 45 && byte bytes (next - 1) /= 45 && next < end then
          case byte bytes next of
            62 -> Some next
-           46 -> if at < after then domain-end bytes end after else None
+           46 -> domain-end bytes end (next + 1)
            _ -> None
        else None
   else None
 
-skip-domain-label: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-domain-label bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-word b || b == 45 then skip-domain-label bytes end (at + 1) else at
-  else at
+is-domain-byte: U8 -> Bool
+is-domain-byte b = is-word b || b == 45
 
 -- | The place after the HTML that starts with the `<` at a place. `missing` has the ends that
 -- aren't in the rest of the text, so that each one is looked for once at most.
@@ -343,9 +324,9 @@ html-end bytes end at missing =
 -- an image.
 open-bracket: Content -> (at: Nat) -> State -> (Nat, State)
 open-bracket content at state = case state.tokens of
-  Plain from until : rest | until == at && from < at && byte content.source.bytes (nat/saturating-sub at 1) == 33 ->
+  Plain from until : rest | until == at && from < at && byte content.source.bytes (at - 1) == 33 ->
     let
-      start = nat/saturating-sub at 1
+      start = at - 1
       before =
         if from < start then State { ..state, tokens = Plain from start : rest }
         else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
@@ -403,7 +384,7 @@ footnote references content bracket at state =
 -- | Take the last tokens, and put them in order.
 taken: (count: Nat) -> List Token -> List Token -> (List Token, List Token)
 taken count tokens after = case tokens of
-  token : before | 0 < count -> taken (nat/saturating-sub count 1) before (token : after)
+  token : before | 0 < count -> taken (count - 1) before (token : after)
   _ -> (after, tokens)
 
 -- | What a link goes to, and the place after it.
@@ -457,5 +438,5 @@ defined-target references content bracket at budget =
     let size = string/byte-length reference.url + maybe 0 string/byte-length reference.title
     if size <= budget then
       Some (Target
-        { next = found.next, url = reference.url, title = reference.title, budget = nat/saturating-sub budget size })
+        { next = found.next, url = reference.url, title = reference.title, budget = budget - size })
       else None

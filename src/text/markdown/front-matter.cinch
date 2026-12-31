@@ -5,7 +5,7 @@
 import data/bytes as bytes
 
 import text/markdown/scan (skip-gaps, skip-run)
-import text/markdown/source (Source, after-ending, byte, line-limit, slice)
+import text/markdown/source (Source, after-ending, byte, count-while, is-in-line, line-limit, slice)
 import text/markdown/tree (Block, Format, FrontMatter, Span, Toml, Yaml)
 
 export front-matter
@@ -34,17 +34,15 @@ between text format at =
 
 is-fence: Bytes -> (mark: U8) -> (limit: Nat) -> (at: Nat) -> Bool
 is-fence bytes mark limit at =
-  let after = skip-run bytes mark limit at
-  in after == at + 3 && limit <= skip-gaps bytes limit after
+  skip-run bytes mark limit at == at + 3 && limit <= skip-gaps bytes limit (at + 3)
 
 -- | The start of the next line that has the same marks.
 closing: Bytes -> (mark: U8) -> (size: Nat) -> (at: Nat) -> Option Nat
 closing bytes mark size at =
   if at < size then
     let
-      limit = line-limit bytes size at
+      count = count-while is-in-line bytes size at
+      limit = at + count
       next = after-ending bytes limit
-    in if is-fence bytes mark limit at then Some at
-       else if at < next then closing bytes mark size next
-       else None
+    in if is-fence bytes mark limit at then Some at else closing bytes mark size next
   else None

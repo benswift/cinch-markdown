@@ -12,10 +12,11 @@ import data/string as string
 import data/unicode as unicode
 import text/html as html
 
-import text/markdown/source (Source, byte, byte-at, from-word, later, slice, to-word)
+import text/markdown/source (Source, byte, count-while, later, slice)
 
 export is-gap, is-space, is-letter, is-digit, is-word, is-punctuation, is-control
-export skip-gaps, skip-spaces, skip-digits, skip-run, skip-until, before-gaps, before-run, digit
+export skip-gaps, skip-spaces, skip-one, skip-run, skip-until, count-run, before-while, before-gaps,
+  digit
 export starts-with, find-any, letter
 export Found (..), label, destination, title, entity, unescaped
 export open-tag, close-tag, skip-name
@@ -54,42 +55,39 @@ is-control b = (0 < b && b < 32) || b == 127
 
 -- | Skip spaces and tabs.
 skip-gaps: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-gaps bytes end at =
-  if at < end then (if is-gap (byte bytes at) then skip-gaps bytes end (at + 1) else at) else at
+skip-gaps bytes end at = at + count-while is-gap bytes end at
 
 -- | Skip spaces, tabs and line endings.
 skip-spaces: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-spaces bytes end at =
-  if at < end then (if is-space (byte bytes at) then skip-spaces bytes end (at + 1) else at) else at
+skip-spaces bytes end at = at + count-while is-space bytes end at
 
-skip-digits: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-digits bytes end at =
-  if at < end then (if is-digit (byte bytes at) then skip-digits bytes end (at + 1) else at) else at
+-- | Skip a byte if it's this one.
+skip-one: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
+skip-one bytes b end at = if at < end && byte bytes at == b then at + 1 else at
+
+-- | How many times a byte is there from a place on. `count-while` can't do this, because the byte
+-- is a local name here.
+count-run: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
+count-run bytes b end at = nat/saturating-sub (skip-run bytes b end at) at
 
 -- | Skip bytes that are all the same.
 skip-run: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
-skip-run bytes b end at =
-  if at < end then (if byte bytes at == b then skip-run bytes b end (at + 1) else at) else at
-
--- | The end of a part of the text without the white space there.
-before-gaps: Bytes -> (start: Nat) -> (end: Nat) -> Nat
-before-gaps bytes start end =
-  if start < end then (if is-space (byte bytes (end - 1)) then before-gaps bytes start (end - 1) else end)
-  else end
-
--- | The start of the bytes at the end of a part that are all the same.
-before-run: Bytes -> U8 -> (start: Nat) -> (end: Nat) -> Nat
-before-run bytes b start end =
-  if start < end then (if byte bytes (end - 1) == b then before-run bytes b start (end - 1) else end)
-  else end
+skip-run bytes b end at = if at < end && byte bytes at == b then skip-run bytes b end (at + 1) else at
 
 -- | Skip to the next byte of one kind.
 skip-until: Bytes -> U8 -> (end: Nat) -> (at: Nat) -> Nat
-skip-until bytes b end at = from-word (until bytes b (to-word end) (to-word at))
+skip-until bytes b end at = if at < end && byte bytes at /= b then skip-until bytes b end (at + 1) else at
 
-until: Bytes -> U8 -> (end: I64) -> (at: I64) -> I64
-until bytes b end at =
-  if at < end then (if byte-at bytes at == b then at else until bytes b end (wrapping-add-i64 at 1)) else at
+-- | Go back over the bytes before a place that pass a test, but not to before `start`. This test
+-- can't use a local name either.
+-- workaround: two-functions-named-parameter
+before-while: (test: U8 -> Bool) -> Bytes -> (start: Nat) -> (end: Nat) -> Nat
+before-while test bytes start end =
+  if start < end && test (byte bytes (end - 1)) then before-while test bytes start (end - 1) else end
+
+-- | The end of a part of the text without the white space there.
+before-gaps: Bytes -> (start: Nat) -> (end: Nat) -> Nat
+before-gaps bytes start end = before-while is-space bytes start end
 
 lower: U8 -> U8
 lower b = if 65 <= b && b <= 90 then bit-or-u8 b 32 else b
@@ -252,14 +250,8 @@ replaced source start at end parts =
 
 -- | Skip the name of a tag. Without one, it stays where it is.
 skip-name: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-name bytes end at = if at < end && is-letter (byte bytes at) then skip-named bytes end (at + 1) else at
-
-skip-named: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-named bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-word b || b == 45 then skip-named bytes end (at + 1) else at
-  else at
+skip-name bytes end at =
+  if is-letter (byte bytes at) then at + count-while (\b -> is-word b || b == 45) bytes end at else at
 
 -- | An opening tag, from the place after its `<`, as the place after it.
 open-tag: Bytes -> (end: Nat) -> (at: Nat) -> Option Nat
@@ -268,7 +260,7 @@ open-tag bytes end at =
   in if at < named then
       let
         last = skip-spaces bytes end (skip-attributes bytes end named)
-        close = if byte bytes last == 47 then last + 1 else last
+        close = skip-one bytes 47 end last
       in if close < end && byte bytes close == 62 then Some (close + 1) else None
      else None
 
@@ -295,7 +287,7 @@ skip-attribute bytes end at =
     b = byte bytes name
   in if at < name && (is-letter b || b == 95 || b == 58) then
       let
-        named = skip-attribute-name bytes end name
+        named = name + count-while is-attribute-byte bytes end name
         equals = skip-spaces bytes end named
       in if equals < end && byte bytes equals == 61 then
           let
@@ -305,13 +297,8 @@ skip-attribute bytes end at =
          else named
      else at
 
-skip-attribute-name: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-attribute-name bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-word b || b == 95 || b == 58 || b == 46 || b == 45 then skip-attribute-name bytes end (at + 1)
-       else at
-  else at
+is-attribute-byte: U8 -> Bool
+is-attribute-byte b = is-word b || b == 95 || b == 58 || b == 46 || b == 45
 
 skip-value: Bytes -> (end: Nat) -> (at: Nat) -> Nat
 skip-value bytes end at =
@@ -319,18 +306,11 @@ skip-value bytes end at =
   in if quote == 34 || quote == 39 then
       let close = skip-until bytes quote end (at + 1)
       in if close < end then close + 1 else at
-     else skip-bare-value bytes end at
+     else at + count-while is-bare-byte bytes end at
 
-skip-bare-value: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-bare-value bytes end at = if at < end then case byte bytes at of
-    34 -> at
-    39 -> at
-    60 -> at
-    61 -> at
-    62 -> at
-    96 -> at
-    b -> if is-space b then at else skip-bare-value bytes end (at + 1)
-  else at
+-- | A byte that an attribute's value can have without quotation marks.
+is-bare-byte: U8 -> Bool
+is-bare-byte b = not (is-space b || b == 34 || b == 39 || (60 <= b && b <= 62) || b == 96)
 
 -- | The code of the character that ends at a place. The start of a text counts as a line ending.
 code-before: Bytes -> (start: Nat) -> (at: Nat) -> U32

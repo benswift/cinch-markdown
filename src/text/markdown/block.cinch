@@ -18,11 +18,12 @@ import text/markdown/options (Options)
 import text/markdown/reference (References)
 import text/markdown/reference as reference
 import text/markdown/scan (
-  before-gaps, before-run, digit, is-digit, is-gap, skip-digits, skip-gaps, skip-run, skip-until,
+  before-gaps, before-while, count-run, digit, is-digit, is-gap, skip-gaps, skip-run, skip-until,
   unescaped
 )
 import text/markdown/source (
-  Content, Literal, Part, Piece, Source, after-ending, byte, line-limit, slice, span-in
+  Content, Literal, Part, Piece, Source, after-ending, byte, count-while, is-in-line, line-limit,
+  next-line, slice, span-in
 )
 import text/markdown/source as source
 import text/markdown/table as table
@@ -204,11 +205,13 @@ through: Source -> (end: Nat) -> (at: Nat) -> (last: Nat) -> State -> (Nat, Stat
 through text end at last state =
   if at < end then
     let
-      limit = line-limit text.bytes end at
-      next = after-ending text.bytes limit
+      bytes = text.bytes
+      size = count-while is-in-line bytes end at
+      limit = at + size
+      next = next-line bytes end at limit
       -- workaround: record-in-tail-call
       line = Line { text, start = at, limit, next, last }
-    in if at < next then through text end next (end-of line) (with-line line state) else (last, state)
+    in through text end next (end-of line) (with-line line state)
   else (last, state)
 
 with-line: Line -> State -> State
@@ -395,7 +398,7 @@ table-under line cursor lines state = do
   columns <-? table/delimiters bytes line.limit cursor.first
   (start, above) <-? case lines of
     Part from until : rest ->
-      let start = line-start bytes from (before-gaps bytes from until)
+      let start = before-while is-in-line bytes from (before-gaps bytes from until)
       in Some (start, if from < start then Part from start : rest else rest)
     _ -> None
   let
@@ -414,14 +417,6 @@ same-size these those = case these of
   _ : rest -> case those of
     _ : others -> same-size rest others
     [] -> False
-
--- | The start of the line that a place is on, or `floor` if that's later.
-line-start: Bytes -> (floor: Nat) -> (at: Nat) -> Nat
-line-start bytes floor at =
-  if floor < at then
-    let b = byte bytes (at - 1)
-    in if b == 10 || b == 13 then at else line-start bytes floor (at - 1)
-  else at
 
 start-of: Line -> (behind: Nat) -> (no-break: Nat) -> Cursor -> State -> Start
 start-of line behind no-break cursor state =
@@ -460,16 +455,17 @@ heading: Line -> Cursor -> Start
 heading line cursor =
   let
     bytes = line.text.bytes
-    after = skip-run bytes 35 line.limit cursor.first
+    level = count-while (_ == 35) bytes line.limit cursor.first
+    after = cursor.first + level
     start = skip-gaps bytes line.limit after
-  in if after <= cursor.first + 6 && (line.limit <= after || after < start) then
-       HeadingStart (nat/saturating-sub after cursor.first) start (heading-end bytes start (before-gaps bytes start line.limit))
+  in if level <= 6 && (line.limit <= after || after < start) then
+       HeadingStart level start (heading-end bytes start (before-gaps bytes start line.limit))
      else Nothing
 
 -- | The end of a heading's text, without the number signs that can come after it.
 heading-end: Bytes -> (start: Nat) -> (end: Nat) -> Nat
 heading-end bytes start end =
-  let mark = before-run bytes 35 start end
+  let mark = before-while (_ == 35) bytes start end
   in if start < mark then (if is-gap (byte bytes (mark - 1)) then before-gaps bytes start mark else end)
      else start
 
@@ -495,8 +491,8 @@ fence line cursor =
   let
     bytes = line.text.bytes
     mark = byte bytes cursor.first
-    after = skip-run bytes mark line.limit cursor.first
-    size = nat/saturating-sub after cursor.first
+    size = count-run bytes mark line.limit cursor.first
+    after = cursor.first + size
     start = skip-gaps bytes line.limit after
   in if size < 3 || (mark == 96 && skip-until bytes mark line.limit after < line.limit) then Nothing
      else FenceStart (Fence
@@ -512,8 +508,8 @@ ends-fence: Line -> Cursor -> Fence -> Bool
 ends-fence line cursor fence =
   let
     bytes = line.text.bytes
-    after = skip-run bytes fence.mark line.limit cursor.first
-  in indent-of cursor < 4 && cursor.first + fence.size <= after && line.limit <= skip-gaps bytes line.limit after
+    size = count-run bytes fence.mark line.limit cursor.first
+  in indent-of cursor < 4 && fence.size <= size && line.limit <= skip-gaps bytes line.limit (cursor.first + size)
 
 -- | The marker of a list item. In a paragraph, the item needs text, and a number has to be 1.
 item: Line -> Cursor -> (in-paragraph: Bool) -> (no-break: Nat) -> Start
@@ -530,9 +526,10 @@ marker-at bytes limit at =
   in if b == 45 || b == 43 || b == 42 then Some (Bullet b, at + 1)
      else if is-digit b then
        let
-         end = skip-digits bytes limit at
+         digits = count-while is-digit bytes limit at
+         end = at + digits
          mark = byte bytes end
-       in if end <= at + 9 && (mark == 46 || mark == 41) then Some (Number (number bytes end at 0) mark, end + 1)
+       in if digits <= 9 && (mark == 46 || mark == 41) then Some (Number (number bytes end at 0) mark, end + 1)
           else None
      else None
 

@@ -5,8 +5,8 @@
 import data/list as list
 import data/machine
 
-import text/markdown/scan (before-gaps, is-gap, skip-gaps, skip-run)
-import text/markdown/source (Content, Part, Piece, Source, byte, byte-at, from-word, to-word)
+import text/markdown/scan (before-gaps, is-gap, skip-gaps, skip-one)
+import text/markdown/source (Content, Part, Piece, Source, byte, count-while, later)
 import text/markdown/source as source
 import text/markdown/tree (Align, Center, Left, Right, Unset)
 
@@ -15,26 +15,24 @@ export delimiters, cells
 -- | How each column is aligned, if a line is the one between the header and the rows. Its cells
 -- have dashes, and a colon on the sides that the text is aligned to.
 delimiters: Bytes -> (limit: Nat) -> (at: Nat) -> Option (List Align)
-delimiters bytes limit at =
-  let start = if byte bytes at == 124 then at + 1 else at
-  in columns bytes limit start []
+delimiters bytes limit at = columns bytes limit (skip-one bytes 124 limit at) []
 
 columns: Bytes -> (limit: Nat) -> (at: Nat) -> List Align -> Option (List Align)
 columns bytes limit at done =
   if at < limit then
     let
       start = skip-blanks bytes limit at
-      dashes = if byte bytes start == 58 then start + 1 else start
-      after = skip-run bytes 45 limit dashes
-      end = if after < limit && byte bytes after == 58 then after + 1 else after
-      next = skip-blanks bytes limit end
-      column = aligned (dashes /= start) (end /= after)
-    in if after <= dashes then None
-       else if limit <= next then Some (list/reverse (column : done))
-       else if byte bytes next /= 124 then None
-       else if limit <= skip-blanks bytes limit (next + 1) then Some (list/reverse (column : done))
-       else if at < next then columns bytes limit (next + 1) (column : done)
-       else None
+      dashes = skip-one bytes 58 limit start
+      count = count-while (_ == 45) bytes limit dashes
+      after = dashes + count
+      close = skip-one bytes 58 limit after
+      blanks = skip-blanks bytes limit close
+      end = later at blanks
+      rest = skip-blanks bytes limit (skip-one bytes 124 limit end)
+      found = aligned (dashes /= start) (close /= after) : done
+    in if count == 0 || (end < limit && byte bytes end /= 124) then None
+       else if limit <= rest then Some (list/reverse found)
+       else columns bytes limit (end + 1) found
   else None
 
 aligned: (left: Bool) -> (right: Bool) -> Align
@@ -46,17 +44,13 @@ aligned left right = case (left, right) of
 
 -- | Skip white space, for which cmark-gfm also takes vertical tabs and form feeds here.
 skip-blanks: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-blanks bytes end at =
-  if at < end then
-    let b = byte bytes at
-    in if is-gap b || b == 11 || b == 12 then skip-blanks bytes end (at + 1) else at
-  else at
+skip-blanks bytes end at = at + count-while (\b -> is-gap b || b == 11 || b == 12) bytes end at
 
 -- | The text of each cell in a row. A pipe after a backslash is part of the text, also in code,
 -- and that backslash isn't.
 cells: Source -> (limit: Nat) -> (at: Nat) -> List Content
 cells text limit at =
-  let start = skip-gaps text.bytes limit (if byte text.bytes at == 124 then at + 1 else at)
+  let start = skip-gaps text.bytes limit (skip-one text.bytes 124 limit at)
   in split text limit start start [] []
 
 split: Source -> (limit: Nat) -> (start: Nat) -> (at: Nat) -> List Piece -> List Content -> List Content
@@ -64,24 +58,15 @@ split text limit start at pieces done =
   if at < limit then
     let
       bytes = text.bytes
-      mark = from-word (until-mark bytes (to-word limit) (to-word at))
-      next = skip-gaps bytes limit (mark + 1)
+      size = count-while (\b -> b /= 124 && b /= 92) bytes limit at
+      mark = at + size
+      gaps = count-while is-gap bytes limit (mark + 1)
+      next = mark + 1 + gaps
     in if limit <= mark then split text limit start limit pieces done
-       else if at < next && byte bytes mark == 124 then
-         split text limit next next [] (cell text start mark pieces : done)
-       else if at <= mark && byte bytes (mark + 1) == 124 then
-         split text limit (mark + 1) (mark + 2) (Part start mark : pieces) done
-       else if at <= mark then split text limit start (mark + 1) pieces done
-       else list/reverse done
+       else if byte bytes mark == 124 then split text limit next next [] (cell text start mark pieces : done)
+       else if byte bytes (mark + 1) == 124 then split text limit (mark + 1) (mark + 2) (Part start mark : pieces) done
+       else split text limit start (mark + 1) pieces done
   else list/reverse (if start < limit then cell text start limit pieces : done else done)
-
--- | Go to the next pipe or backslash.
-until-mark: Bytes -> (end: I64) -> (at: I64) -> I64
-until-mark bytes end at =
-  if at < end then
-    let b = byte-at bytes at
-    in if b == 124 || b == 92 then at else until-mark bytes end (wrapping-add-i64 at 1)
-  else at
 
 cell: Source -> (start: Nat) -> (end: Nat) -> List Piece -> Content
 cell text start end pieces =

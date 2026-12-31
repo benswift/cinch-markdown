@@ -9,33 +9,23 @@ import data/machine
 import data/string (Builder, sb-finish, sb-new, sb-push-str)
 import data/string as string
 
-import text/markdown/scan (is-space, is-word, letter, skip-until, starts-with)
-import text/markdown/source (byte, byte-at, from-word, to-word)
+import text/markdown/scan (is-space, is-word, letter, skip-one, starts-with)
+import text/markdown/source (byte, count-while)
 
 export push-escaped, escape, address, is-safe, filtered
 
 -- | Add a text with the characters escaped that mean something in HTML.
 push-escaped: Builder %1 -> String -> Builder
-push-escaped html text = replaced skip-unescaped escaped-byte text html
+push-escaped html text = replaced can-show escaped text html
 
 escape: String -> String
 escape text = sb-finish (push-escaped (sb-new ()) text)
 
-skip-unescaped: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-unescaped bytes end at = from-word (until-escaped bytes (to-word end) (to-word at))
+can-show: U8 -> Bool
+can-show b = b /= 34 && b /= 38 && b /= 60 && b /= 62
 
-until-escaped: Bytes -> (end: I64) -> (at: I64) -> I64
-until-escaped bytes end at =
-  if at < end then case byte-at bytes at of
-    34 -> at
-    38 -> at
-    60 -> at
-    62 -> at
-    _ -> until-escaped bytes end (wrapping-add-i64 at 1)
-  else at
-
-escaped-byte: U8 -> String
-escaped-byte b = case b of
+escaped: Bytes -> (at: Nat) -> String
+escaped bytes at = case byte bytes at of
   34 -> "&quot;"
   38 -> "&amp;"
   60 -> "&lt;"
@@ -43,11 +33,7 @@ escaped-byte b = case b of
 
 -- | An address for an attribute. Characters that a URL can't have are percent-encoded.
 address: String -> String
-address url = sb-finish (replaced skip-unencoded encoded-byte url (sb-new ()))
-
-skip-unencoded: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-unencoded bytes end at =
-  if at < end then (if can-stay (byte bytes at) then skip-unencoded bytes end (at + 1) else at) else at
+address url = sb-finish (replaced can-stay encoded url (sb-new ()))
 
 can-stay: U8 -> Bool
 can-stay b = is-word b || (35 <= b && b <= 47 && b /= 38) || (case b of
@@ -61,32 +47,34 @@ can-stay b = is-word b || (35 <= b && b <= 47 && b /= 38) || (case b of
   126 -> True
   _ -> False)
 
-encoded-byte: U8 -> String
-encoded-byte b =
-  if b == 38 then "&amp;"
+encoded: Bytes -> (at: Nat) -> String
+encoded bytes at =
+  if byte bytes at == 38 then "&amp;"
   else
     let
       digits = "0123456789ABCDEF"
-      code = u32-to-nat (u8-to-u32 b)
+      code = u32-to-nat (u8-to-u32 (byte bytes at))
       digit-of value = string/slice-bytes digits value (value + 1)
     in string/concat-all ["%", digit-of (code / 16), digit-of (code % 16)]
 
--- | Add a text with something else in place of some of its bytes. `skip` finds the next of them,
--- and `other` has the text for it.
-replaced: (skip: Bytes -> Nat -> Nat -> Nat) -> (other: U8 -> String) -> String -> Builder %1 -> Builder
-replaced skip other text out =
+-- | Add a text with something else in place of each byte that can't stay as it is. `other` has the
+-- text for the one at a place.
+replaced: (stays: U8 -> Bool) -> (other: Bytes -> (at: Nat) -> String) -> String -> Builder %1 -> Builder
+replaced stays other text out =
   let bytes = string/to-bytes text
-  in parts skip other text bytes (bytes/len bytes) 0 out
+  in parts stays other text bytes (bytes/len bytes) 0 out
 
 parts:
-  (skip: Bytes -> Nat -> Nat -> Nat) -> (other: U8 -> String) -> String -> Bytes -> (size: Nat) -> (start: Nat) -> Builder %1
+  (stays: U8 -> Bool) -> (other: Bytes -> (at: Nat) -> String) -> String -> Bytes -> (size: Nat) -> (start: Nat) -> Builder %1
   -> Builder
-parts skip other text bytes size start out =
+parts stays other text bytes size start out =
   if start < size then
-    let at = skip bytes size start
-    in if start <= at && at < size then
+    let
+      same = count-while stays bytes size start
+      at = start + same
+    in if at < size then
          let before = sb-push-str out (string/slice-bytes text start at)
-         in parts skip other text bytes size (at + 1) (sb-push-str before (other (byte bytes at)))
+         in parts stays other text bytes size (at + 1) (sb-push-str before (other bytes at))
        else sb-push-str out (if start == 0 then text else string/slice-bytes text start size)
   else out
 
@@ -114,23 +102,16 @@ lowered text = string/pack (list/map char/to-lower-ascii (string/unpack text))
 -- | HTML in which tags such as `<script>` are text. They change how a browser reads what comes
 -- after them.
 filtered: String -> String
-filtered html = sb-finish (replaced skip-unfiltered escaped-byte html (sb-new ()))
+filtered html = sb-finish (replaced (_ /= 60) without-tag html (sb-new ()))
 
-skip-unfiltered: Bytes -> (end: Nat) -> (at: Nat) -> Nat
-skip-unfiltered bytes end at =
-  if at < end then
-    let
-      open = skip-until bytes 60 end at
-      name = if byte bytes (open + 1) == 47 then open + 2 else open + 1
-    in if at <= open && not (is-filtered bytes end name) then skip-unfiltered bytes end (open + 1) else open
-  else at
-
--- | Whether one of the tags has its name at a place.
-is-filtered: Bytes -> (size: Nat) -> (at: Nat) -> Bool
-is-filtered bytes size at = list/any is-tag names
+-- | What a `<` becomes, which depends on the name after it.
+without-tag: Bytes -> (at: Nat) -> String
+without-tag bytes at = if list/any is-tag names then "&lt;" else "<"
   where
+    size = bytes/len bytes
+    after-slash = skip-one bytes 47 size (at + 1)
     names = ["title", "textarea", "style", "xmp", "iframe", "noembed", "noframes", "script", "plaintext"]
     is-tag name =
-      let after = at + string/byte-length name
-      in starts-with bytes size at name && (is-space (byte bytes after) || byte bytes after == 62
+      let after = after-slash + string/byte-length name
+      in starts-with bytes size after-slash name && (is-space (byte bytes after) || byte bytes after == 62
            || (byte bytes after == 47 && byte bytes (after + 1) == 62))

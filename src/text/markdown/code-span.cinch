@@ -9,9 +9,9 @@ import data/string as string
 
 import text/markdown/map (Map)
 import text/markdown/map as map
-import text/markdown/scan (letter, skip-run, skip-until)
+import text/markdown/scan (letter)
 import text/markdown/source (
-  Literal, Part, Piece, Source, after-ending, line-limit, slice, together
+  Literal, Part, Piece, Source, after-ending, count-while, is-in-line, line-limit, slice, together
 )
 
 export Ticks (..), all-ticks, ticks-at, code-text
@@ -30,11 +30,12 @@ runs: Bytes -> (end: Nat) -> (at: Nat) -> List Seen -> List Seen
 runs bytes end at found =
   if at < end then
     let
-      start = skip-until bytes 96 end at
-      next = skip-run bytes 96 end start
+      text = count-while (_ /= 96) bytes end at
+      start = at + text
+      size = count-while (_ == 96) bytes end start
       -- workaround: record-in-tail-call
-      run = Seen { start, size = nat/saturating-sub next start }
-    in if at < next && start < next then runs bytes end next (run : found) else found
+      run = Seen { start, size }
+    in if 0 < size then runs bytes end (start + size) (run : found) else found
   else found
 
 data Seen = { start: Nat, size: Nat }
@@ -75,11 +76,11 @@ code-text source start end =
 lines: Bytes -> (end: Nat) -> (at: Nat) -> List Piece -> List Piece
 lines bytes end at pieces =
   if at < end then
-    let limit = line-limit bytes end at
-    in if limit < end then
-        let next = after-ending bytes limit
-        in if at < next then lines bytes end next (Literal " " : Part at limit : pieces) else pieces
-       else Part at end : pieces
+    let
+      size = count-while is-in-line bytes end at
+      limit = at + size
+      next = after-ending bytes limit
+    in if limit < end then lines bytes end next (Literal " " : Part at limit : pieces) else Part at end : pieces
   else pieces
 
 only-spaces: String -> (size: Nat) -> (at: Nat) -> Bool
