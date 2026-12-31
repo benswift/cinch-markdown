@@ -34,6 +34,8 @@ SETTINGS = {
     "CINCH_HEAP_LIMIT": "2G",
     "CINCH_LEAK_CHECK": "1",
 }
+# The limit for one program. No text takes much longer than its length calls for.
+SECONDS = 120
 PACKAGE = f"""
 schema = 2
 name = "test/program"
@@ -158,13 +160,17 @@ def build(compiler: str, entry: Path, output: Path) -> None:
 
 
 def tested(program: Path) -> None:
-    done = subprocess.run(
-        [program],
-        env=os.environ | SETTINGS,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        done = subprocess.run(
+            [program],
+            env=os.environ | SETTINGS,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise BuildError(f"took more than {SECONDS} s") from None
     if done.returncode != 0:
         report = [one for one in done.stdout.splitlines() if not one.startswith("ok ")]
         raise BuildError("\n".join([*report, done.stderr, f"status {done.returncode}"]))
