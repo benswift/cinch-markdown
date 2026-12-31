@@ -331,7 +331,7 @@ starts line room behind no-break cursor state =
       -- an empty item either, as after any other text.
       (None, rest) -> if level == 2 && is-break line cursor then with-break line cursor rest else with-text line 0 cursor rest
     HeadingStart level start end ->
-      let content = Content { source = line.text, start, end, origin = source/Same }
+      let content = source/part line.text start end
       in with-block (draft/Heading (Span { start = cursor.first, end = end-of line }) level content) (cleared line behind state)
     BreakStart -> with-break line cursor (cleared line behind state)
     FenceStart fence -> State { ..cleared line behind state, leaf = Fenced fence }
@@ -372,7 +372,7 @@ with-row line behind cursor state = case state.leaf of
     cells ->
       let
         end = end-of line
-        empty = Content { source = line.text, start = end, end, origin = source/Same }
+        empty = source/part line.text end end
         (fitting, spare) = fitted grid.columns cells empty state.spare []
         row = Row { span = Span { start = cursor.first, end }, cells = fitting }
       in State { ..state, leaf = Grid (Table { ..grid, rows = row : grid.rows }), spare }

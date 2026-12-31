@@ -2,6 +2,7 @@
 
 #![deny(undeclared-diverges)]
 
+import data/array as array
 import data/bytes as bytes
 import data/list as list
 import data/machine
@@ -12,8 +13,8 @@ import text/markdown/tree (Span)
 
 export Source (..), new, start-of, byte, count-while, slice
 export Piece (..), add, together
-export Content (..), Origin (..), content, span-in, is-in-line, line-limit, after-ending, next-line,
-  later
+export Content (..), content, part, item-at, span-in, is-in-line, line-limit, after-ending,
+  next-line, later
 
 -- | A text. `slice` cuts parts from the `String` without checking them, and the parser reads
 -- the bytes. It's `plain` if it has no NUL and no carriage return, which `slice` replaces.
@@ -110,69 +111,72 @@ text-of source piece = case piece of
   Literal text -> text
 
 -- | The text of a block, from `start` to `end`. It's a part of the document if all of its lines
--- follow on from each other there, and a text of its own otherwise.
-data Content = { source: Source, start: Nat, end: Nat, origin: Origin }
+-- follow on from each other there, and a text of its own otherwise. `moved` has the parts that
+-- such a text is put together from, in their order.
+data Content = { source: Source, start: Nat, end: Nat, moved: Array Moved }
 
--- | Where the parts of a text of its own were in the document.
-data Origin
-  | Same: Origin
-  | Moved: (at: Nat) -> (from: Nat) -> Origin
-  -- | What's before `at` is in the first one.
-  | Split: (at: Nat) -> Origin -> Origin -> Origin
+-- | A part that starts at `at` in the text of its own, and at `from` in the document.
+data Moved
+  | Moved: (at: Nat) -> (from: Nat) -> Moved
+
+-- | A part of the document as a content.
+part: Source -> (start: Nat) -> (end: Nat) -> Content
+part source start end = Content { source, start, end, moved = array/empty }
 
 -- | The content that pieces make, which have the last one first.
 content: Source -> List Piece -> Content
 content source pieces = case pieces of
-  [Part start end] -> Content { source, start, end, origin = Same }
+  [Part start end] -> part source start end
   _ ->
     let
-      (texts, origins) = laid-out source (list/reverse pieces) 0 [] []
+      (texts, moved) = laid-out source (list/reverse pieces) 0 [] []
       text = string/concat-all (list/reverse texts)
       bytes = string/to-bytes text
     in Content
       { source = Source { text, bytes, plain = source.plain }
       , start = 0
       , end = bytes/len bytes
-      , origin = balanced 64 (list/reverse origins)
+      , moved = array/from-list (list/reverse moved)
       }
 
--- | The text of each piece and the origin of each part, both with the last one first. NULs and
+-- | The text of each piece and the place of each part, both with the last one first. NULs and
 -- carriage returns stay as they are, so that places after them still match.
-laid-out: Source -> List Piece -> (at: Nat) -> List String -> List (Nat, Origin) -> (List String, List (Nat, Origin))
-laid-out source pieces at texts origins = case pieces of
-  [] -> (texts, origins)
+laid-out: Source -> List Piece -> (at: Nat) -> List String -> List Moved -> (List String, List Moved)
+laid-out source pieces at texts moved = case pieces of
+  [] -> (texts, moved)
   Part start end : rest ->
     let text = string/slice-bytes source.text start end
-    in laid-out source rest (at + string/byte-length text) (text : texts) ((at, Moved at start) : origins)
-  Literal text : rest -> laid-out source rest (at + string/byte-length text) (text : texts) origins
-
--- | A tree over the origins. Each round halves how many there are, so 64 rounds are enough for
--- any list that fits in memory.
-balanced: (rounds: Nat) -> List (Nat, Origin) -> Origin
-balanced rounds origins = case origins of
-  [] -> Same
-  [(_, only)] -> only
-  _ -> if rounds == 0 then Same else balanced (rounds - 1) (in-pairs origins [])
-
-in-pairs: List (Nat, Origin) -> List (Nat, Origin) -> List (Nat, Origin)
-in-pairs origins done = case origins of
-  (first, before) : (second, after) : rest -> in-pairs rest ((first, Split second before after) : done)
-  [last] -> list/reverse (last : done)
-  [] -> list/reverse done
+    in laid-out source rest (at + string/byte-length text) (text : texts) (Moved at start : moved)
+  Literal text : rest -> laid-out source rest (at + string/byte-length text) (text : texts) moved
 
 -- | Where a place in a content is in the document.
-place: Origin -> Nat -> Nat
-place origin at = case origin of
-  Same -> at
-  Moved start from -> if start <= at then from + (at - start) else from
-  Split second before after -> if at < second then place before at else place after at
+place: Array Moved -> Nat -> Nat
+place moved at = case item-at (\(Moved start _) -> start) moved at of
+  Some (Moved start from) -> from + nat/saturating-sub at start
+  None -> at
+
+-- | The last item that starts at or before a place, or else the first one. The items have to be
+-- in the order of their starts. The library's `binary-search-by` takes about twice as long, and
+-- three times on Stage 3.
+item-at: forall a. (start: a -> Nat) -> Array a -> (at: Nat) -> Option a
+item-at start items at = item-between start items at 0 (array/length items)
+
+-- | The same for the items from `low` on that are before `high`.
+item-between: forall a. (start: a -> Nat) -> Array a -> (at: Nat) -> (low: Nat) -> (high: Nat) -> Option a
+item-between start items at low high =
+  if low + 1 < high then
+    let middle = low + (high - low) / 2
+    in case array/get items middle of
+      Some item | start item <= at -> item-between start items at middle high
+      _ -> item-between start items at low middle
+  else array/get items low
 
 -- | Where a part of a content is in the document. The end comes from the last byte, because
 -- what follows that can be on another line.
 span-in: Content -> (start: Nat) -> (end: Nat) -> Span
 span-in content start end =
-  let from = place content.origin start
-  in Span { start = from, end = if start < end then place content.origin (end - 1) + 1 else from }
+  let from = place content.moved start
+  in Span { start = from, end = if start < end then place content.moved (end - 1) + 1 else from }
 
 -- | The place of the next line ending, or the end of the text.
 line-limit: Bytes -> (end: Nat) -> (at: Nat) -> Nat

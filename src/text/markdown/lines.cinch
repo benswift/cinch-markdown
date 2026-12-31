@@ -3,13 +3,11 @@
 #![deny(undeclared-diverges)]
 
 import data/array as array
-import data/array/search as search
 import data/bytes as bytes
 import data/list as list
 import data/machine
-import data/nat as nat
 
-import text/markdown/source (byte)
+import text/markdown/source (byte, item-at)
 import text/markdown/source as source
 
 export Lines, lines, Point (..), point
@@ -52,16 +50,9 @@ starts-character b = b < 128 || 192 <= b
 
 -- | The line and the column of an offset.
 point: Lines -> (offset: Nat) -> Point
-point lines offset =
-  let
-    (index, found) = search/binary-search-by by-offset lines.marks offset
-    near = if found then index else nat/saturating-sub index 1
-  in case array/get lines.marks near of
-    Some known -> mark known.line (column-at lines.bytes offset known.offset known.column) offset
-    None -> mark 1 1 offset
-
-by-offset: Point -> Nat -> Ordering
-by-offset known at = if known.offset < at then LT else if known.offset == at then EQ else GT
+point lines offset = case item-at (\known -> known.offset) lines.marks offset of
+  Some near -> mark near.line (column-at lines.bytes offset near.offset near.column) offset
+  None -> mark 1 1 offset
 
 column-at: Bytes -> (end: Nat) -> (at: Nat) -> (column: Nat) -> Nat
 column-at bytes end at column =
