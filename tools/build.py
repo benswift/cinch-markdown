@@ -76,10 +76,8 @@ def seed(task: str, entry: Path, folder: Path) -> Path:
     copy = folder / "main.cinch"
     shutil.copy(entry, copy)
     program = folder / "program"
-    # workaround: closure-with-old-layout
-    options = ["--no-specialise-arguments"]
-    if task == "build":
-        options += ["--opt-level", "3", "-o", str(program)]
+    options = ["--opt-level", "3", "-o", str(program)] if task == "build" else []
+    # With CINCH_BASE_ARTIFACT=0, LLVM can inline the library.
     run(["cinch", task, copy, *options], folder, CINCH_BASE_ARTIFACT="0")
     return program
 
