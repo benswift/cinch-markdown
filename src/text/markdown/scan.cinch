@@ -3,7 +3,6 @@
 
 #![deny(undeclared-diverges)]
 
-import data/bytes as bytes
 import data/char as char
 import data/list as list
 import data/machine

@@ -2,7 +2,7 @@
 -- writes a JSON array with the HTML of each. An object has the text of a document in
 -- `markdown`, and the names of GitHub's extensions that it needs in `extensions`.
 
-import data/json (JArr, JArrEnd, JObj, JObjEnd, JStr, Json)
+import data/json (JArr, JArrEnd, JObj, JStr, Json)
 import data/list as list
 import data/path as path
 import data/string as string

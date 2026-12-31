@@ -8,7 +8,7 @@ import data/nat as nat
 import data/option as option
 import data/string as string
 
-import text/markdown/address (Address, is-web-mark, web-address)
+import text/markdown/address (is-web-mark, web-address)
 import text/markdown/address as address
 import text/markdown/code-span (Ticks, all-ticks, code-text, ticks-at)
 import text/markdown/emphasis (

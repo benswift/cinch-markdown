@@ -11,7 +11,7 @@ import text/markdown/fold (push-folded)
 import text/markdown/map (Map)
 import text/markdown/map as map
 import text/markdown/scan (
-  Found, destination, is-gap, is-space, label, skip-gaps, skip-spaces, title, unescaped
+  Found, destination, is-space, label, skip-gaps, skip-spaces, title, unescaped
 )
 import text/markdown/source (Source, byte, slice)
 

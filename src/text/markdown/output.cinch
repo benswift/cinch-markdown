@@ -2,7 +2,6 @@
 
 #![deny(undeclared-diverges)]
 
-import data/list as list
 import data/string (Builder, sb-new, sb-push-line, sb-push-str, sb-push-strs)
 import data/string as string
 import text/show
