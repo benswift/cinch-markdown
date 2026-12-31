@@ -32,6 +32,7 @@ cases =
   , Case "front matter" front-matter
   , Case "without extensions" without-extensions
   , Case "footnotes" footnotes
+  , Case "a reference that has no footnote" without-its-footnote
   , Case "plain text" plain-text
   , Case "limits" limits
   , Case "long texts" long-texts
@@ -214,8 +215,10 @@ attributes: Unit -> List Check
 attributes _ = show-as
   [("[a](<b\"c>)", "<p><a href=\"b%22c\">a</a></p>\n")
   , ("[a](b '\"><c>')", "<p><a href=\"b\" title=\"&quot;&gt;&lt;c&gt;\">a</a></p>\n")
+  , ("![a](<b\"&c>)", "<p><img src=\"b%22&amp;c\" alt=\"a\" /></p>\n")
   , ("![\"><a>](b)", "<p><img src=\"b\" alt=\"&quot;&gt;\" /></p>\n")
   , ("``` \"><a>\n```", "<pre><code class=\"language-&quot;&gt;&lt;a&gt;\"></code></pre>\n")
+  , ("``` language-\"><a>\n```", "<pre><code class=\"language-&quot;&gt;&lt;a&gt;\"></code></pre>\n")
   ]
 
 filtered: Unit -> List Check
@@ -344,6 +347,14 @@ to-text label number = string/concat-all
   ["<a href=\"#fnref-", label, "\" class=\"footnote-backref\" data-footnote-backref data-footnote-backref-idx=\""
   , number, "\" aria-label=\"Back to reference ", number, "\">↩</a>"
   ]
+
+-- | The parser makes no such reference, but a program can.
+without-its-footnote: Unit -> List Check
+without-its-footnote _ =
+  let
+    span = markdown/Span { start = 0, end = 0 }
+    blocks = [markdown/Paragraph span [markdown/FootnoteReference span "<b>"]]
+  in [assert-eq "its label" "<p>[^&lt;b&gt;]</p>\n" (markdown/render (markdown/usual markdown/Untrusted) blocks)]
 
 plain-text: Unit -> List Check
 plain-text _ = case markdown/parse markdown/github "a *b* `c` ![d](e) <f>&lt;\\*\ng" of
