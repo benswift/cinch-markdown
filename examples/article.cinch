@@ -14,7 +14,6 @@ import data/path as path
 import data/string as string
 import effect/fs as fs
 import effect/process as process
-import text/html as html
 import text/markdown as markdown
 import text/show
 
@@ -64,17 +63,15 @@ house-style = markdown/Renderer { trust = markdown/Trusted, block = show-block, 
 
 show-block: markdown/Block -> markdown/Shown
 show-block block = case block of
-  markdown/Code _ "mermaid" _ -> markdown/Tagged "<pre class=\"mermaid\">" "</pre>"
+  markdown/Code _ "mermaid" _ -> markdown/Tagged "pre" [("class", "mermaid")]
   markdown/Code _ "note" text -> markdown/Instead (note text)
-  markdown/Heading _ 2 children ->
-    markdown/Tagged (string/concat-all ["<h2 id=\"", name-of children, "\">"]) "</h2>"
+  markdown/Heading _ 2 children -> markdown/Tagged "h2" [("id", name-of children)]
   _ -> markdown/Usual
 
 show-inline: markdown/Inline -> markdown/Shown
 show-inline inline = case inline of
   markdown/Link _ url _ _ | string/has-prefix "symbol:" url ->
-    let name = string/slice-bytes url 7 (string/byte-length url)
-    in markdown/Tagged (string/concat-all ["<a href=\"/library/", html/escape name, "\">"]) "</a>"
+    markdown/Tagged "a" [("href", string/concat "/library/" (string/slice-bytes url 7 (string/byte-length url)))]
   _ -> markdown/Usual
 
 note: String -> String

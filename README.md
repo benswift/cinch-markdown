@@ -91,7 +91,7 @@ how each node shows:
 
 ```cinch
 show-block block = case block of
-  markdown/Code _ "mermaid" _ -> markdown/Tagged "<pre class=\"mermaid\">" "</pre>"
+  markdown/Code _ "mermaid" _ -> markdown/Tagged "pre" [("class", "mermaid")]
   markdown/Code _ "note" text -> markdown/Instead (note text)
 ```
 

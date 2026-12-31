@@ -37,8 +37,10 @@ data Shown
   | Usual: Shown
   -- | This HTML, whatever is in the node. An empty text leaves the node out.
   | Instead: String -> Shown
-  -- | What's in the node, with these tags in place of the usual ones
-  | Tagged: (open: String) -> (close: String) -> Shown
+  -- | What's in the node, in an element with this name in place of the usual one. The values of
+  -- its attributes can be any text. An address from the document can run code, so a program has
+  -- to check it.
+  | Tagged: (name: String) -> (attributes: List (String, String)) -> Shown
   -- | The usual HTML between two others
   | Around: (before: String) -> (after: String) -> Shown
 
@@ -75,10 +77,17 @@ flow how tight fresh lead blocks out = case blocks of
         _ -> flow how tight True "" rest (one how lead block (on-new-line fresh out))
       Instead "" -> flow how tight fresh lead rest out
       Instead html -> flow how tight True "" rest (push-line (push (on-new-line fresh out) lead) html)
-      Tagged open close ->
-        flow how tight True "" rest (push-line (inside how lead block (push (on-new-line fresh out) open)) close)
+      Tagged name attributes ->
+        let (open, close) = element name attributes
+        in flow how tight True "" rest (push-line (inside how lead block (push (on-new-line fresh out) open)) close)
       Around before after ->
         flow how tight True "" rest (push-line (one how lead block (push (on-new-line fresh out) before)) after)
+
+-- | The tags of an element.
+element: (name: String) -> (attributes: List (String, String)) -> (String, String)
+element name attributes =
+  let all = string/concat-all (list/map (\(key, value) -> attribute key value) attributes)
+  in (string/concat-all ["<", name, all, ">"], string/concat-all ["</", name, ">"])
 
 on-new-line: (fresh: Bool) -> Output %1 -> Output
 on-new-line fresh out = if fresh then out else push out "\n"
@@ -184,7 +193,9 @@ inlines how children out = case children of
   child : rest -> case how.inline child of
     Usual -> inlines how rest (inline how child out)
     Instead html -> inlines how rest (push out html)
-    Tagged open close -> inlines how rest (push (inside-inline how child (push out open)) close)
+    Tagged name attributes ->
+      let (open, close) = element name attributes
+      in inlines how rest (push (inside-inline how child (push out open)) close)
     Around before after -> inlines how rest (push (inline how child (push out before)) after)
 
 inline: Renderer -> Inline -> Output %1 -> Output
@@ -293,7 +304,9 @@ in-order how contents out = case contents of
   one-of : rest -> in-order how rest (case one-of.shown of
     Usual -> footnote one-of out
     Instead html -> push-line out html
-    Tagged open close -> push-line (in-footnote one-of (push out open)) close
+    Tagged name attributes ->
+      let (open, close) = element name attributes
+      in push-line (in-footnote one-of (push out open)) close
     Around before after -> push-line (footnote one-of (push out before)) after)
 
 footnote: Content -> Output %1 -> Output

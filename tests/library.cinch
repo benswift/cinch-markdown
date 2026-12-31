@@ -235,18 +235,17 @@ for-site = markdown/Renderer { trust = markdown/Untrusted, block = own-block, in
 
 own-block: markdown/Block -> markdown/Shown
 own-block block = case block of
-  markdown/Heading _ _ children ->
-    markdown/Tagged (string/concat-all ["<h1 id=\"", markdown/plain-text children, "\">"]) "</h1>"
+  markdown/Heading _ _ children -> markdown/Tagged "h1" [("id", markdown/plain-text children)]
   markdown/Code _ "math" value -> markdown/Instead (string/concat-all ["<math>", value, "</math>"])
-  markdown/Code _ _ _ -> markdown/Tagged "<pre>" "</pre>"
+  markdown/Code _ _ _ -> markdown/Tagged "pre" []
   markdown/Table _ _ _ _ -> markdown/Around "<div>" "</div>"
   markdown/BlockQuote _ _ -> markdown/Instead ""
-  markdown/FootnoteDefinition _ label _ -> markdown/Tagged (string/concat-all ["<li>", label, ": "]) "</li>"
+  markdown/FootnoteDefinition _ label _ -> markdown/Tagged "li" [("title", label)]
   _ -> markdown/Usual
 
 own-inline: markdown/Inline -> markdown/Shown
 own-inline inline = case inline of
-  markdown/Link _ url _ _ -> markdown/Tagged (string/concat-all ["<a target=\"_blank\" href=\"", url, "\">"]) "</a>"
+  markdown/Link _ url _ _ -> markdown/Tagged "a" [("target", "_blank"), ("href", url)]
   markdown/Image _ _ _ children -> markdown/Instead (string/concat-all ["(", markdown/plain-text children, ")"])
   markdown/Strong _ _ -> markdown/Around "[" "]"
   _ -> markdown/Usual
@@ -256,6 +255,7 @@ from-the-caller _ =
   let shows source html = assert-eq source html (markdown/render for-site (markdown/parse markdown/github source))
   in
     [shows "# a *b*" "<h1 id=\"a b\">a <em>b</em></h1>\n"
+    , shows "# a\"> & <b>" "<h1 id=\"a&quot;&gt; &amp; \">a&quot;&gt; &amp; &lt;b&gt;</h1>\n"
     , shows "- # a\n- b" "<ul>\n<li>\n<h1 id=\"a\">a</h1>\n</li>\n<li>b</li>\n</ul>\n"
     , shows "``` math\na < b\n```" "<math>a < b\n</math>\n"
     , shows "```\na < b\n```" "<pre>a &lt; b\n</pre>\n"
