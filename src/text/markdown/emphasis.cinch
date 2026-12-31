@@ -62,7 +62,10 @@ data Opener = { run: Run, before: List Token }
 
 -- | For each kind of closing marks, a place that has no opener for them before it. Without it,
 -- a text with many marks that don't match would take too long.
-type Floors = List (Nat, Nat)
+type Floors = List (Kind, Nat)
+
+-- | What decides which openers closing marks fit. `size` is the rest after a division by three.
+data Kind = { mark: U8, opens: Bool, size: Nat } deriving (Eq)
 
 -- | What a run of marks leaves after it has closed all that it can. `inside` has the tokens
 -- since the last opener, last one first.
@@ -88,7 +91,7 @@ close links content run count openers inside floors =
   if 0 < count then
     let
       left = Run { ..run, count, start = run.start + nat/saturating-sub run.size count }
-      kind = kind-of run
+      kind = Kind { mark = run.mark, opens = run.opens, size = run.size % 3 }
       open = Closed { run = left, openers, inside, floors = (kind, left.start) : list/filter (\(other, _) -> other /= kind) floors }
     in case opener-for run (option/from 0 (list/lookup kind floors)) openers of
       None -> open
@@ -105,10 +108,6 @@ close links content run count openers inside floors =
              let (outer, within) = wrapped links content opener others left 1 Emphasis tokens
              in close links content run (count - 1) outer within floors
   else Closed { run = Run { ..run, count }, openers, inside, floors }
-
--- | The kind of some closing marks, as far as it matters for finding an opener.
-kind-of: Run -> Nat
-kind-of run = u32-to-nat (u8-to-u32 run.mark) + (if run.opens then 256 else 0) + run.size % 3 * 512
 
 -- | The nearest opener that closing marks fit, down to a place in the text.
 opener-for: Run -> (floor: Nat) -> List Opener -> Option Opener
