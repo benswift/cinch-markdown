@@ -84,46 +84,38 @@ on-new-line: (fresh: Bool) -> Output %1 -> Output
 on-new-line fresh out = if fresh then out else push out "\n"
 
 one: Renderer -> (lead: String) -> Block -> Output %1 -> Output
-one how lead block out = push (inside how lead block (open how.trust block out)) (close how.trust block)
+one how lead block out =
+  let (open, close) = tags how.trust block
+  in push (inside how lead block (push out open)) close
 
--- | Add the usual opening tag of a block.
-open: Trust -> Block -> Output %1 -> Output
-open trust block out = case block of
-  Paragraph _ _ -> push out "<p>"
-  Heading _ level _ -> push-all out ["<h", show level, ">"]
-  BlockQuote _ _ -> push out "<blockquote>\n"
-  BulletList _ _ _ -> push out "<ul>\n"
-  OrderedList _ 1 _ _ -> push out "<ol>\n"
-  OrderedList _ start _ _ -> push-all out ["<ol start=\"", show start, "\">\n"]
-  Code _ info _ -> open-code (language info) out
-  Html _ _ -> push out (if shows-html trust then "" else "<p>")
-  Table _ _ _ _ -> push out "<table>\n"
-  _ -> out
+-- | The usual tags before and after what's in a block. If a block only has one, that's the second.
+tags: Trust -> Block -> (String, String)
+tags trust block = case block of
+  Paragraph _ _ -> ("<p>", "</p>\n")
+  Heading _ level _ -> (string/concat-all ["<h", show level, ">"], string/concat-all ["</h", show level, ">\n"])
+  ThematicBreak _ -> ("", "<hr />\n")
+  BlockQuote _ _ -> ("<blockquote>\n", "</blockquote>\n")
+  BulletList _ _ _ -> ("<ul>\n", "</ul>\n")
+  OrderedList _ 1 _ _ -> ("<ol>\n", "</ol>\n")
+  OrderedList _ start _ _ -> (string/concat-all ["<ol start=\"", show start, "\">\n"], "</ol>\n")
+  Code _ info _ -> (open-code (language info), "</code></pre>\n")
+  Html _ _ -> if shows-html trust then ("", "") else ("<p>", "</p>\n")
+  Table _ _ _ _ -> ("<table>\n", "</table>\n")
+  Definition _ _ _ _ -> ("", "")
+  FootnoteDefinition _ _ _ -> ("", "")
+  FrontMatter _ _ _ -> ("", "")
 
-open-code: (name: String) -> Output %1 -> Output
-open-code name out = case name of
-  "" -> push out "<pre><code>"
-  _ | string/has-prefix "language-" name -> push-all out ["<pre><code class=\"", escape name, "\">"]
-  _ -> push-all out ["<pre><code class=\"language-", escape name, "\">"]
-
--- | The usual closing tag of a block, or the only one.
-close: Trust -> Block -> String
-close trust block = case block of
-  Paragraph _ _ -> "</p>\n"
-  Heading _ level _ -> string/concat-all ["</h", show level, ">\n"]
-  ThematicBreak _ -> "<hr />\n"
-  BlockQuote _ _ -> "</blockquote>\n"
-  BulletList _ _ _ -> "</ul>\n"
-  OrderedList _ _ _ _ -> "</ol>\n"
-  Code _ _ _ -> "</code></pre>\n"
-  Html _ _ -> if shows-html trust then "" else "</p>\n"
-  Table _ _ _ _ -> "</table>\n"
-  _ -> ""
+open-code: (name: String) -> String
+open-code name = case name of
+  "" -> "<pre><code>"
+  _ | string/has-prefix "language-" name -> string/concat-all ["<pre><code class=\"", escape name, "\">"]
+  _ -> string/concat-all ["<pre><code class=\"language-", escape name, "\">"]
 
 shows-html: Trust -> Bool
 shows-html trust = case trust of
   Untrusted -> False
-  _ -> True
+  Filtered -> True
+  Trusted -> True
 
 -- | What's in a block.
 inside: Renderer -> (lead: String) -> Block -> Output %1 -> Output
@@ -136,7 +128,10 @@ inside how lead block out = case block of
   Code _ _ value -> push-text out value
   Html _ value -> push out (raw how.trust value)
   Table _ columns header others -> table how columns header others out
-  _ -> out
+  ThematicBreak _ -> out
+  Definition _ _ _ _ -> out
+  FootnoteDefinition _ _ _ -> out
+  FrontMatter _ _ _ -> out
 
 raw: Trust -> (value: String) -> String
 raw trust value = case trust of
@@ -194,32 +189,28 @@ inlines how children out = case children of
     Around before after -> inlines how rest (push (inline how child (push out before)) after)
 
 inline: Renderer -> Inline -> Output %1 -> Output
-inline how child out = case child of
-  Text _ value -> push-text out value
-  _ -> push (inside-inline how child (open-inline how.trust child out)) (close-inline how.trust child)
+inline how child out =
+  let (open, close) = inline-tags how.trust child
+  in push (inside-inline how child (push out open)) close
 
--- | Add the usual opening tag of an inline. The text of an image goes into an attribute of its
--- tag.
-open-inline: Trust -> Inline -> Output %1 -> Output
-open-inline trust child out = case child of
-  Emphasis _ _ -> push out "<em>"
-  Strong _ _ -> push out "<strong>"
-  Delete _ _ -> push out "<del>"
-  InlineCode _ _ -> push out "<code>"
-  Link _ url title _ | can-show trust url -> push-all out ["<a href=\"", address url, "\"", title-attribute title, ">"]
-  Image _ url _ _ | can-show trust url -> push-all out ["<img src=\"", address url, "\" alt=\""]
-  _ -> out
-
-close-inline: Trust -> Inline -> String
-close-inline trust child = case child of
-  Emphasis _ _ -> "</em>"
-  Strong _ _ -> "</strong>"
-  Delete _ _ -> "</del>"
-  InlineCode _ _ -> "</code>"
-  Break _ -> "<br />\n"
-  Link _ url _ _ | can-show trust url -> "</a>"
-  Image _ url title _ | can-show trust url -> string/concat-all ["\"", title-attribute title, " />"]
-  _ -> ""
+-- | The usual tags of an inline. The text of an image goes into an attribute of its tag.
+inline-tags: Trust -> Inline -> (String, String)
+inline-tags trust child = case child of
+  Text _ _ -> ("", "")
+  Emphasis _ _ -> ("<em>", "</em>")
+  Strong _ _ -> ("<strong>", "</strong>")
+  Delete _ _ -> ("<del>", "</del>")
+  InlineCode _ _ -> ("<code>", "</code>")
+  Break _ -> ("", "<br />\n")
+  Link _ url title _ ->
+    if can-show trust url then (string/concat-all ["<a href=\"", address url, "\"", title-attribute title, ">"], "</a>")
+    else ("", "")
+  Image _ url title _ ->
+    if can-show trust url then
+      (string/concat-all ["<img src=\"", address url, "\" alt=\""], string/concat-all ["\"", title-attribute title, " />"])
+    else ("", "")
+  InlineHtml _ _ -> ("", "")
+  FootnoteReference _ _ -> ("", "")
 
 -- | What's in an inline.
 inside-inline: Renderer -> Inline -> Output %1 -> Output
@@ -243,7 +234,8 @@ title-attribute title = case title of
 can-show: Trust -> (url: String) -> Bool
 can-show trust url = case trust of
   Untrusted -> is-safe url
-  _ -> True
+  Filtered -> True
+  Trusted -> True
 
 -- | The first word after the fence of a code block, which is often the name of a language.
 language: (info: String) -> String
