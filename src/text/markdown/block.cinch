@@ -51,8 +51,8 @@ document options text =
       None -> ([], top)
     start = State
       { options
-      , here = Frame { kind = Root, start = 0, done = matter }
-      , around = []
+      , done = matter
+      , frames = []
       , depth = 0
       , leaf = NoLeaf
       , outer = Some Anything
@@ -61,14 +61,15 @@ document options text =
       }
     (last, state) = through text (bytes/len text.bytes) first 0 start
     end = close-leaf text last (close-frames text last state.depth state)
-  in (list/reverse end.here.done, end.references)
+  in (list/reverse end.done, end.references)
 
--- | What has been read so far. `here` is the innermost open container, and `around` has the
--- others, up to the document itself. `leaf` is the open block in `here` that isn't a container.
+-- | What has been read so far. `done` has the finished blocks that aren't in a container, last
+-- one first, and `frames` has the open containers from the innermost one. `leaf` is the open
+-- block in that one that isn't a container.
 data State =
   { options: Options
-  , here: Frame
-  , around: List Frame
+  , done: List Block
+  , frames: List Frame
   , depth: Nat
   , leaf: Leaf
   -- | What the next line has to match, or `None` if the containers have changed
@@ -83,7 +84,6 @@ data State =
 data Frame = { kind: Kind, start: Nat, done: List Block }
 
 data Kind
-  | Root: Kind
   | Quote: Kind
   | InList: Listing -> Kind
   -- | A footnote. `after` is where its marker ends.
@@ -128,11 +128,10 @@ data Outer
   | BlankOnly: Outer
 
 outer-of: State -> Outer
-outer-of state = list/foldl around-inner (around-inner Anything state.here) state.around
+outer-of state = list/foldl around-inner Anything state.frames
 
 around-inner: Outer -> Frame -> Outer
 around-inner inner frame = case frame.kind of
-  Root -> inner
   Quote -> AfterMark (behind-of inner + 1) inner
   InList listing ->
     if listing.open then after-columns listing.needs inner else BlankOnly
@@ -277,10 +276,10 @@ beside line behind cursor state =
 
 -- | An item can start with a blank line, but not with two.
 end-empty-item: State -> State
-end-empty-item state = case state.here.kind of
-  InList listing | listing.open && list/is-empty state.here.done ->
-    let items = item-of state.here listing : listing.items
-    in State { ..state, here = Frame { ..state.here, kind = InList (Listing { ..listing, open = False, items }) }, outer = None }
+end-empty-item state = case state.frames of
+  (here @ Frame { kind = InList listing, done = [], .. }) : around | listing.open ->
+    let items = item-of here listing : listing.items
+    in State { ..state, frames = Frame { ..here, kind = InList (Listing { ..listing, open = False, items }) } : around, outer = None }
   _ -> state
 
 -- | What a line starts.
@@ -566,10 +565,10 @@ item-space line cursor after =
 with-item: Line -> (behind: Nat) -> (start: Nat) -> Marker -> (after: Nat) -> (needs: Nat) -> State -> State
 with-item line behind start marker after needs state =
   let near = cleared line (nat/saturating-sub behind 1) state
-  in case near.here.kind of
-    InList listing | 0 < behind && goes-on listing.marker marker ->
-      let again = Listing { ..listing, needs, after, open = True, items = items-of near.here listing }
-      in State { ..near, here = Frame { kind = InList again, start, done = [] }, outer = None }
+  in case near.frames of
+    (here @ Frame { kind = InList listing, .. }) : around | 0 < behind && goes-on listing.marker marker ->
+      let again = Listing { ..listing, needs, after, open = True, items = items-of here listing }
+      in State { ..near, frames = Frame { kind = InList again, start, done = [] } : around, outer = None }
     _ ->
       let listing = Listing { start, marker, needs, after, open = True, items = [] }
       in open (InList listing) start (if 0 < behind then close-here line.text line.last near else near)
@@ -591,14 +590,16 @@ end-in frame after = case frame.done of
 open: Kind -> (start: Nat) -> State -> State
 open kind start state = State
   { ..state
-  , here = Frame { kind, start, done = [] }
-  , around = state.here : state.around
+  , frames = Frame { kind, start, done = [] } : state.frames
   , depth = state.depth + 1
   , outer = None
   }
 
+-- | Add a finished block to the innermost container.
 with-block: Block -> State -> State
-with-block block state = State { ..state, here = Frame { ..state.here, done = block : state.here.done } }
+with-block block state = case state.frames of
+  [] -> State { ..state, done = block : state.done }
+  here : around -> State { ..state, frames = Frame { ..here, done = block : here.done } : around }
 
 -- | Close the block that's open, and the innermost `count` containers.
 cleared: Line -> (count: Nat) -> State -> State
@@ -610,22 +611,16 @@ close-frames text last count state =
   if 0 < count then close-frames text last (count - 1) (close-here text last (close-leaf text last state)) else state
 
 close-here: Source -> (last: Nat) -> State -> State
-close-here text last state = case state.around of
+close-here text last state = case state.frames of
   [] -> state
-  parent : around -> State
-    { ..state
-    , here = Frame { ..parent, done = with-closed text last state.here parent.done }
-    , around
-    , depth = nat/saturating-sub state.depth 1
-    , outer = None
-    }
+  here : frames ->
+    with-block (closed text last here) (State { ..state, frames, depth = nat/saturating-sub state.depth 1, outer = None })
 
-with-closed: Source -> (last: Nat) -> Frame -> List Block -> List Block
-with-closed text last frame blocks = case frame.kind of
-  Root -> blocks
-  Quote -> draft/BlockQuote (Span { start = frame.start, end = last }) (list/reverse frame.done) : blocks
+closed: Source -> (last: Nat) -> Frame -> Block
+closed text last frame = case frame.kind of
+  Quote -> draft/BlockQuote (Span { start = frame.start, end = last }) (list/reverse frame.done)
   Note label after ->
-    draft/Footnote (Span { start = frame.start, end = end-in frame after }) label (list/reverse frame.done) : blocks
+    draft/Footnote (Span { start = frame.start, end = end-in frame after }) label (list/reverse frame.done)
   InList listing ->
     let
       items = list/reverse (items-of frame listing)
@@ -635,7 +630,7 @@ with-closed text last frame blocks = case frame.kind of
         Number value _ -> Some value
       tight = not (is-spaced text.bytes spans || list/any (\item -> is-spaced text.bytes (list/map span-of item.children)) items)
       end = list/foldl (\_ span -> span.end) listing.after spans
-    in draft/Items (Span { start = listing.start, end }) start tight items : blocks
+    in draft/Items (Span { start = listing.start, end }) start tight items
 
 -- | Whether a blank line comes between two of the parts.
 is-spaced: Bytes -> List Span -> Bool
