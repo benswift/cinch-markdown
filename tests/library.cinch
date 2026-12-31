@@ -30,6 +30,7 @@ cases =
   , Case "line endings" line-endings
   , Case "characters that aren't text" odd-characters
   , Case "front matter" front-matter
+  , Case "text that isn't a table" not-a-table
   , Case "without extensions" without-extensions
   , Case "footnotes" footnotes
   , Case "a reference that has no footnote" without-its-footnote
@@ -311,6 +312,14 @@ front-matter _ =
     , assert-eq "it doesn't show" "<p>b</p>\n" (markdown/to-html options "---\na\n---\nb")
     , assert-eq "only if it's asked for" "<hr />\n<h2>a</h2>\n<p>b</p>\n" (markdown/to-html markdown/github "---\na\n---\nb")
     ]
+
+-- | Each cell in the line under a header has dashes, and nothing else but a colon on each side.
+not-a-table: Unit -> List Check
+not-a-table _ = show-as
+  [("a|b\n-c-", "<p>a|b\n-c-</p>\n")
+  , ("a|b\n-|:", "<p>a|b\n-|:</p>\n")
+  , ("a|b\n-||", "<p>a|b\n-||</p>\n")
+  ]
 
 without-extensions: Unit -> List Check
 without-extensions _ =
