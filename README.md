@@ -130,9 +130,12 @@ and none of the code comes from another Markdown library.
 
 `setup` builds the seed in `.work`, and downloads the specs and cmark's tests.
 `test` compares the HTML of every example, and runs cmark's hostile documents
-and long ones that repeat each example. The programs have 8 MB of stack, as a
-task does, and have to free all of their memory. If `.work/cinch` has Stage 3 as
-well, the tests run on both compilers.
+and long ones that repeat each example.
+[tests/library.cinch](tests/library.cinch) has the tests for places, untrusted
+documents, HTML from the caller and limits, which also run in a build without
+options. The programs have 8 MB of stack, as a task does, and have to free all
+of their memory. If `.work/cinch` has Stage 3 as well, the tests run on both
+compilers.
 
 ## Licence
 

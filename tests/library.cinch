@@ -416,7 +416,14 @@ long-texts _ =
     text = case markdown/parse markdown/github source of
       [markdown/Paragraph _ children] -> markdown/plain-text children
       _ -> ""
+    -- A tree can't get deeper than this.
+    deepest = string/concat-all [string/repeat 1000 "- ", string/repeat 2000 "*", "a", string/repeat 2000 "*"]
+    html = string/concat-all
+      [string/repeat 999 "<ul>\n<li>\n", "<ul>\n<li>", string/repeat 1000 "<strong>", "a", string/repeat 1000 "</strong>"
+      , string/repeat 1000 "</li>\n</ul>\n"
+      ]
   in
     [assert-eq "the last of 100,000 lines" 100001 end.line
     , assert-eq "the text of 100,000 lines" 199999 (string/byte-length text)
+    , assert-eq "1,000 levels of emphasis in 1,000 lists" html (markdown/to-html markdown/github deepest)
     ]

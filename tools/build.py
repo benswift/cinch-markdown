@@ -8,6 +8,9 @@
     tools/build.py test FILE...
     tools/build.py build seed|stage3 FILE OUTPUT
 
+The programs are optimised. `test` also runs each as the seed builds it without options, because
+that one needs several times as much stack.
+
 Each build gets a folder of its own outside the project, because the seed writes beside the
 program. There the program is a package that depends on this one, so package.toml has to list
 every module. Stage 3 gets the program and all of its modules as one file.
@@ -21,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,14 +77,17 @@ def run(command: list[str | Path], folder: Path, **settings: str) -> None:
         raise BuildError("\n".join([done.stdout, done.stderr, *notes]).strip())
 
 
-def seed(task: str, entry: Path, folder: Path) -> Path:
+def seed(task: str, entry: Path, folder: Path, optimised: bool = True) -> Path:
     (folder / "package.toml").write_text(PACKAGE)
     copy = folder / "main.cinch"
     shutil.copy(entry, copy)
     program = folder / "program"
-    options = ["--opt-level", "3", "-o", str(program)] if task == "build" else []
-    # With CINCH_BASE_ARTIFACT=0, LLVM can inline the library.
-    run(["cinch", task, copy, *options], folder, CINCH_BASE_ARTIFACT="0")
+    command = ["cinch", task, copy, *(["-o", str(program)] if task == "build" else [])]
+    if task == "build" and optimised:
+        # With CINCH_BASE_ARTIFACT=0, LLVM can inline the library.
+        run([*command, "--opt-level", "3"], folder, CINCH_BASE_ARTIFACT="0")
+    else:
+        run(command, folder)
     return program
 
 
@@ -151,7 +158,11 @@ def stage3(task: str, entry: Path, folder: Path) -> Path:
     return folder / "program.exe"
 
 
-MAKE = {"seed": seed, "stage3": stage3}
+MAKE = {
+    "seed": seed,
+    "seed without options": partial(seed, optimised=False),
+    "stage3": stage3,
+}
 
 
 def build(compiler: str, entry: Path, output: Path) -> None:
@@ -191,7 +202,8 @@ def check(entries: list[Path], task: str) -> bool:
                 return str(error)
         return None
 
-    jobs = [(entry, compiler) for entry in entries for compiler in compilers()]
+    ways = [*compilers(), "seed without options"] if task == "test" else compilers()
+    jobs = [(entry, way) for entry in entries for way in ways]
     with ThreadPoolExecutor(6) as pool:
         troubles = list(pool.map(trouble, jobs))
     for (entry, compiler), found in zip(jobs, troubles, strict=True):
