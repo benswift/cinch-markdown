@@ -204,7 +204,8 @@ def long_documents(everything: list[Suite]) -> dict[str, str]:
     documents = {
         name: text * (LONG // len(text.encode()) + 1) for text, name in found.items()
     }
-    labels = range(60_000)
+    # They go down and then up. Without its balance, a map of them would be two long lists.
+    labels = [f"{n:05}" for n in (*range(20_000, 0, -1), *range(20_001, 40_001))]
     uses = "".join(f"[^{n}] " for n in labels)
     documents["footnotes"] = uses + "".join(f"\n\n[^{n}]: note" for n in labels)
     return documents
