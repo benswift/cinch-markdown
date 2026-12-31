@@ -38,7 +38,7 @@ read: Options -> References -> Content -> (budget: Nat) -> (List Inline, Nat)
 read options references content budget =
   let
     start = State
-      { tokens = [], size = 0, brackets = [], unlinked = 0, full = 0, ticks = None, missing = [], budget }
+      { tokens = [], brackets = [], opened = 0, linked = 0, full = 0, ticks = None, missing = [], budget }
     last = through options references content content.end content.start start
     (_, found) = inlines options.autolinks content (list/reverse last.tokens)
   in (found, last.budget)
@@ -46,12 +46,12 @@ read options references content budget =
 -- | What has been read of a text. `tokens` and `brackets` have the last one first.
 data State =
   { tokens: List Token
-  -- | How many tokens there are
-  , size: Nat
   , brackets: List Bracket
-  -- | How many of the outer brackets can't start a link, because there's one in them already
-  , unlinked: Nat
-  -- | Brackets with fewer tokens before them than this have too many levels of inlines in them.
+  -- | The place of the last opening bracket. Those before it have a bracket in them.
+  , opened: Nat
+  -- | Brackets before this place have a link in them, so they can't start another one.
+  , linked: Nat
+  -- | Brackets before this place have too many levels of inlines in them.
   , full: Nat
   -- | The backticks from here on, once there have been any
   , ticks: Option (List Ticks)
@@ -60,9 +60,8 @@ data State =
   , budget: Nat
   }
 
--- | An opening bracket that hasn't been closed. `size` counts the tokens before it, and `depth`
--- the brackets around it. `nested` is for one with another bracket in it.
-data Bracket = { image: Bool, start: Nat, size: Nat, depth: Nat, nested: Bool }
+-- | An opening bracket that hasn't been closed
+data Bracket = { image: Bool, start: Nat }
 
 through: Options -> References -> Content -> (end: Nat) -> (at: Nat) -> State -> State
 through options references content end at state =
@@ -109,7 +108,13 @@ is-plain b = case b of
   _ -> True
 
 with-token: Token -> State -> State
-with-token token state = State { ..state, tokens = token : state.tokens, size = state.size + 1 }
+with-token token state = State { ..state, tokens = token : state.tokens }
+
+-- | The same tokens, with the text at the end only up to a place.
+cut-at: (place: Nat) -> List Token -> List Token
+cut-at place tokens = case tokens of
+  Plain start _ : rest -> if start < place then Plain start place : rest else rest
+  _ -> tokens
 
 -- | Read a character that can start something, and return the place after what it does start.
 special: Options -> References -> Content -> (at: Nat) -> State -> (Nat, State)
@@ -141,11 +146,7 @@ line-ending content at state =
     start = case state.tokens of
       Plain from until : _ | until == at -> before-gaps bytes from at
       _ -> at
-    before = case state.tokens of
-      Plain from _ : rest | start < at ->
-        if from < start then State { ..state, tokens = Plain from start : rest }
-        else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
-      _ -> state
+    before = if start < at then State { ..state, tokens = cut-at start state.tokens } else state
     shows = start + 2 <= at && byte bytes (at - 1) == 32 && byte bytes (at - 2) == 32
   in (next, with-token (if shows then Node 0 (Break (span-in content start next)) else Plain at next) before)
 
@@ -214,7 +215,7 @@ marks tildes content at state =
 -- so in brackets it has to wait until it's clear that they aren't a link.
 web: Content -> (at: Nat) -> State -> (Nat, State)
 web content at state = case state.tokens of
-  Plain from until : rest | until == at && list/is-empty state.brackets ->
+  Plain from until : _ | until == at && list/is-empty state.brackets ->
     let
       bytes = content.source.bytes
       before = if content.start < from then byte bytes (nat/saturating-sub from 1) else 10
@@ -223,9 +224,7 @@ web content at state = case state.tokens of
         let
           text = slice content.source found.start found.end
           link = Node 1 (address/link (span-in content found.start found.end) found.prefix text)
-          cut = if from < found.start then State { ..state, tokens = Plain from found.start : rest }
-            else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
-        in (found.end, with-token link cut)
+        in (found.end, with-token link (State { ..state, tokens = cut-at found.start state.tokens }))
       None -> as-text at (at + 1) state
   _ -> as-text at (at + 1) state
 
@@ -324,23 +323,14 @@ html-end bytes end at missing =
 -- an image.
 open-bracket: Content -> (at: Nat) -> State -> (Nat, State)
 open-bracket content at state = case state.tokens of
-  Plain from until : rest | until == at && from < at && byte content.source.bytes (at - 1) == 33 ->
-    let
-      start = at - 1
-      before =
-        if from < start then State { ..state, tokens = Plain from start : rest }
-        else State { ..state, tokens = rest, size = nat/saturating-sub state.size 1 }
-    in with-bracket True start (at + 1) before
+  Plain from until : _ | until == at && from < at && byte content.source.bytes (at - 1) == 33 ->
+    with-bracket True (at - 1) (at + 1) (State { ..state, tokens = cut-at (at - 1) state.tokens })
   _ -> with-bracket False at (at + 1) state
 
 with-bracket: (image: Bool) -> (start: Nat) -> (next: Nat) -> State -> (Nat, State)
 with-bracket image start next state =
-  let
-    (depth, around) = case state.brackets of
-      [] -> (0, [])
-      outer : rest -> (outer.depth + 1, Bracket { ..outer, nested = True } : rest)
-    bracket = Bracket { image, start, size = state.size, depth, nested = False }
-  in (next, with-token (Plain start next) (State { ..state, brackets = bracket : around }))
+  let brackets = Bracket { image, start } : state.brackets
+  in (next, with-token (Plain start next) (State { ..state, brackets, opened = start }))
 
 -- | A closing bracket makes a link or an image of what's after the last opening one, if there's
 -- a target for it. Otherwise it can be a reference to a footnote.
@@ -348,22 +338,22 @@ close-bracket: References -> Content -> (at: Nat) -> State -> (Nat, State)
 close-bracket references content at state = case state.brackets of
   [] -> as-text at (at + 1) state
   bracket : brackets ->
-    let closed = State { ..state, brackets, unlinked = if state.unlinked < bracket.depth then state.unlinked else bracket.depth }
-    in if (bracket.depth < state.unlinked && not bracket.image) || bracket.size < state.full then as-text at (at + 1) closed
-       else case link-target references content bracket at state.budget of
+    let closed = State { ..state, brackets }
+    in if (bracket.start < state.linked && not bracket.image) || bracket.start < state.full then as-text at (at + 1) closed
+       else case link-target references content bracket (bracket.start < state.opened) at state.budget of
          None -> footnote references content bracket at closed
          Some found ->
            let
-             (inside, before) = taken (nat/saturating-sub state.size (bracket.size + 1)) state.tokens []
+             (inside, before) = taken bracket.start state.tokens []
              (height, children) = inlines False content inside
              span = span-in content bracket.start found.next
              make = if bracket.image then Image else Link
-             done = State { ..closed, tokens = list/drop 1 before, size = bracket.size, budget = found.budget }
-           in if max-height <= height then as-text at (at + 1) (State { ..closed, full = state.size })
+             done = State { ..closed, tokens = before, budget = found.budget }
+           in if max-height <= height then as-text at (at + 1) (State { ..closed, full = at })
               else
                 (found.next
                 , with-token (Node (height + 1) (make span found.url found.title children))
-                    (if bracket.image then done else State { ..done, unlinked = bracket.depth })
+                    (if bracket.image then done else State { ..done, linked = bracket.start })
                 )
 
 -- | A reference to a footnote, as in `[^label]`, if there's one with that label.
@@ -376,24 +366,26 @@ footnote references content bracket at state =
     None -> as-text at (at + 1) state
     Some note ->
       let
-        (_, before) = taken (nat/saturating-sub state.size (bracket.size + 1)) state.tokens []
+        (_, before) = taken bracket.start state.tokens []
         node = Node 0 (FootnoteReference (span-in content start (at + 1)) note.label)
-        cleared = State { ..state, tokens = list/drop 1 before, size = bracket.size }
+        cleared = State { ..state, tokens = before }
       in (at + 1, with-token node (if bracket.image then with-token (Plain bracket.start start) cleared else cleared))
 
--- | Take the last tokens, and put them in order.
-taken: (count: Nat) -> List Token -> List Token -> (List Token, List Token)
-taken count tokens after = case tokens of
-  token : before | 0 < count -> taken (count - 1) before (token : after)
-  _ -> (after, tokens)
+-- | The tokens after the opening bracket at a place, in their order, and those before it.
+taken: (start: Nat) -> List Token -> (after: List Token) -> (List Token, List Token)
+taken start tokens after = case tokens of
+  [] -> (after, [])
+  Plain from _ : before | from == start -> (after, before)
+  token : before -> taken start before (token : after)
 
 -- | What a link goes to, and the place after it.
 data Target = { next: Nat, url: String, title: Option String, budget: Nat }
 
-link-target: References -> Content -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
-link-target references content bracket at budget = case written-target content (at + 1) budget of
+-- | `nested` is for a bracket with another one in it.
+link-target: References -> Content -> Bracket -> (nested: Bool) -> (at: Nat) -> (budget: Nat) -> Option Target
+link-target references content bracket nested at budget = case written-target content (at + 1) budget of
   Some found -> Some found
-  None -> defined-target references content bracket (at + 1) budget
+  None -> defined-target references content bracket nested (at + 1) budget
 
 -- | A target in parentheses, such as `(url "title")`.
 written-target: Content -> (at: Nat) -> (budget: Nat) -> Option Target
@@ -420,8 +412,8 @@ written-target content at budget =
 
 -- | A target that has a definition. The label comes after the bracket, as in `[text][label]`,
 -- or it's the text in the bracket, which can have `[]` after it.
-defined-target: References -> Content -> Bracket -> (at: Nat) -> (budget: Nat) -> Option Target
-defined-target references content bracket at budget =
+defined-target: References -> Content -> Bracket -> (nested: Bool) -> (at: Nat) -> (budget: Nat) -> Option Target
+defined-target references content bracket nested at budget =
   let
     source = content.source
     bytes = source.bytes
@@ -431,7 +423,7 @@ defined-target references content bracket at budget =
     found <-? case (if at < end then label bytes end at else None) of
       Some after -> Some after
       None ->
-        if bracket.nested then None
+        if nested then None
         else if at + 1 < end && byte bytes at == 91 && byte bytes (at + 1) == 93 then Some (Found { ..text, next = at + 2 })
         else Some text
     reference <-? reference/find source found.start found.end references
